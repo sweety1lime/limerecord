@@ -1,14 +1,14 @@
-//! Recording a monitor into a file.
+//! Recording a monitor and its sound into files, continuously or as replays of the last minutes.
 //!
 //! Four threads share the work, so that a stall in one does not cost frames in another: the
 //! capture thread takes a picture for every slot of the frame grid, the encoder thread feeds the
-//! hardware encoder, the audio thread records and compresses the sound tracks, and the writer
-//! thread does everything that touches the disk. Frames travel between them as references to
+//! hardware encoder, the audio thread records and compresses the sound tracks, and the output
+//! thread keeps the replay buffer and writes files. Frames travel between them as references to
 //! textures, never as copies.
 //!
 //! Picture and sound share one clock, the performance counter, and one starting point on it.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel};
@@ -21,35 +21,40 @@ use crate::convert::Converter;
 use crate::d3d::{Display, Gpu};
 use crate::duplication::{Duplication, Frame};
 use crate::encode::{
-    EncoderChoice, EncoderConfig, EncoderFrame, FramePool, Packet, VideoEncoder, default_encoders,
+    EncoderChoice, EncoderConfig, EncoderFrame, FramePool, VideoEncoder, default_encoders,
 };
-use crate::mux::Muxer;
+use crate::mux::Stream;
+use crate::output::{self, Ending, Message, Output, SavedFile, Saving};
 use crate::pacing::FrameClock;
 use crate::priority::RealtimeThread;
+use crate::replay::ReplayConfig;
 use crate::{Error, Result, audio};
 
-/// Packets the writer may lag behind: about ten seconds of 60 fps video and five sound tracks.
+/// Packets the output may lag behind: about ten seconds of 60 fps video and five sound tracks.
 /// They are small, and a sleeping hard disk takes seconds to answer.
 const PACKET_QUEUE: usize = 3000;
-
-/// A packet and the stream it belongs to.
-type StreamPacket = (usize, Packet);
+/// The stream of the video; the sound tracks follow in the order of [`TRACKS`].
+const VIDEO: usize = 0;
 
 pub struct RecorderConfig {
     pub display: Display,
     pub fps: u32,
     /// `None` picks the encoder that fits the monitor's GPU.
     pub encoder: Option<EncoderChoice>,
-    /// The container follows from the extension: `.mkv` or `.mp4`.
-    pub path: PathBuf,
     /// `None` records without sound.
     pub audio: Option<AudioConfig>,
+    /// `None` keeps no replay.
+    pub replay: Option<ReplayConfig>,
 }
 
+/// Captures and encodes from start to finish. What becomes of it is up to
+/// [`start_recording`](Self::start_recording) and [`save_replay`](Self::save_replay), which work
+/// independently of each other.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     threads: Option<Threads>,
-    /// When the first moment of the file was recorded.
+    messages: Option<SyncSender<Message>>,
+    /// When capturing began.
     pub started: Instant,
     pub encoder: EncoderChoice,
     /// Size of the video. It stays the same when the monitor changes its mode.
@@ -63,12 +68,12 @@ struct Threads {
     capture: JoinHandle<Result<CaptureStats>>,
     encoder: JoinHandle<Result<()>>,
     audio: Option<JoinHandle<Result<AudioStats>>>,
-    writer: JoinHandle<Result<u64>>,
+    output: JoinHandle<Ending>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CaptureStats {
-    /// Slots of the frame grid that passed while recording.
+    /// Slots of the frame grid that passed.
     pub slots: u64,
     /// Slots for which the capture woke up too late. They repeat the picture before them.
     pub late: u64,
@@ -86,12 +91,14 @@ pub struct CaptureStats {
 }
 
 #[derive(Debug)]
-pub struct Recording {
+pub struct Session {
     pub capture: CaptureStats,
-    /// `None` when recorded without sound.
+    /// `None` without sound.
     pub audio: Option<AudioStats>,
-    /// Size of the encoded video.
-    pub bytes: u64,
+    /// The recording that was running at the end.
+    pub recording: Option<Result<SavedFile>>,
+    /// Why the replay could not be kept on disk. It was then shorter than asked for.
+    pub replay_error: Option<Error>,
 }
 
 impl Recorder {
@@ -104,28 +111,22 @@ impl Recorder {
         let converter = Converter::new(&gpu.device, width, height)?;
         let pool = FramePool::new(&gpu.device, width, height)?;
 
-        let mut muxer = Muxer::create(&config.path)?;
         let choices = match config.encoder {
             Some(choice) => vec![choice],
             None => default_encoders(config.display.vendor),
         };
-        let (video, encoder) = open_encoder(
-            choices,
-            &pool,
-            config.fps,
-            muxer.needs_global_header(),
-            &config.display.adapter_name,
-        )?;
-        let video_stream = muxer.add_video(&video)?;
+        let (video, encoder) =
+            open_encoder(choices, &pool, config.fps, &config.display.adapter_name)?;
+        let mut streams = vec![Stream::video(&video)?];
         let mut audio_encoders = Vec::new();
         if config.audio.is_some() {
-            for (index, title) in TRACKS.iter().enumerate() {
-                let encoder = AudioEncoder::new(muxer.needs_global_header())?;
-                let stream = muxer.add_audio(&encoder, title, index == 0)?;
-                audio_encoders.push((stream, encoder));
+            for title in TRACKS {
+                let encoder = AudioEncoder::new()?;
+                streams.push(Stream::audio(&encoder, title, streams.len() == 1)?);
+                audio_encoders.push(encoder);
             }
         }
-        muxer.start()?;
+        let output = Output::new(streams, config.replay)?;
 
         // A quarter of a second of frames: enough to ride out a busy encoder, little enough video
         // memory to keep.
@@ -150,6 +151,7 @@ impl Recorder {
             None => Instant::now(),
         };
 
+        let encoder_packets = packets_in.clone();
         let capture = Capture {
             gpu,
             duplication,
@@ -165,11 +167,12 @@ impl Recorder {
             threads: Some(Threads {
                 capture: spawn("capture", move || capture.run())?,
                 encoder: spawn("encoder", move || {
-                    encode(video, video_stream, frames_out, packets_in)
+                    encode(video, frames_out, encoder_packets)
                 })?,
                 audio,
-                writer: spawn("writer", move || write(muxer, video_stream, packets_out))?,
+                output: spawn("output", move || output.run(packets_out))?,
             }),
+            messages: Some(packets_in),
             started: start,
             encoder,
             width,
@@ -185,14 +188,56 @@ impl Recorder {
             .is_some_and(|t| !t.capture.is_finished())
     }
 
-    /// Stops and completes the file. After an error the file still holds everything up to it.
-    pub fn finish(mut self) -> Result<Recording> {
+    /// Starts writing everything to a file, beginning with the last keyframe: up to two seconds
+    /// before this call. The container follows from the extension: `.mkv` or `.mp4`.
+    pub fn start_recording(&self, path: &Path) -> Result<()> {
+        let (reply, result) = mpsc::channel();
+        self.send(Message::StartRecording {
+            path: path.into(),
+            reply,
+        })?;
+        result.recv().unwrap_or_else(|_| Err(output::gone()))
+    }
+
+    /// Ends the recording with this moment. Its last sound is still on the way, so the file is
+    /// complete a little later.
+    pub fn stop_recording(&self) -> Result<Saving> {
+        let (reply, result) = mpsc::channel();
+        self.send(Message::StopRecording {
+            until: self.started.elapsed(),
+            reply,
+        })?;
+        Ok(Saving(result))
+    }
+
+    /// Writes the last minutes up to this moment to a file, in the background. The replay begins
+    /// with a keyframe and can be up to two seconds longer than configured.
+    pub fn save_replay(&self, path: &Path) -> Result<Saving> {
+        let (reply, result) = mpsc::channel();
+        self.send(Message::SaveReplay {
+            path: path.into(),
+            until: self.started.elapsed(),
+            reply,
+        })?;
+        Ok(Saving(result))
+    }
+
+    fn send(&self, message: Message) -> Result<()> {
+        self.messages
+            .as_ref()
+            .and_then(|messages| messages.send(message).ok())
+            .ok_or_else(output::gone)
+    }
+
+    /// Stops and completes all files. After an error they still hold everything up to it.
+    pub fn finish(mut self) -> Result<Session> {
         self.end().expect("finish() runs once")
     }
 
-    fn end(&mut self) -> Option<Result<Recording>> {
+    fn end(&mut self) -> Option<Result<Session>> {
         let threads = self.threads.take()?;
         self.stop.store(true, Ordering::Relaxed);
+        self.messages = None;
         // Each thread ends when the one before it hangs up. When one fails, its neighbours stop
         // without an error of their own.
         let capture = threads.capture.join().expect("the capture thread panicked");
@@ -200,13 +245,13 @@ impl Recorder {
         let audio = threads
             .audio
             .map(|audio| audio.join().expect("the audio thread panicked"));
-        let writer = threads.writer.join().expect("the writer thread panicked");
-        Some(writer.and_then(|bytes| {
-            encoder?;
-            Ok(Recording {
+        let ending = threads.output.join().expect("the output thread panicked");
+        Some(encoder.and_then(|()| {
+            Ok(Session {
                 capture: capture?,
                 audio: audio.transpose()?,
-                bytes,
+                recording: ending.recording,
+                replay_error: ending.replay_error,
             })
         }))
     }
@@ -230,7 +275,6 @@ fn open_encoder(
     choices: Vec<EncoderChoice>,
     pool: &FramePool,
     fps: u32,
-    global_header: bool,
     adapter: &str,
 ) -> Result<(VideoEncoder, EncoderChoice)> {
     let mut failure = Error::Unsupported(format!(
@@ -242,7 +286,6 @@ fn open_encoder(
             fps,
             keyframe_interval: fps * 2,
             options: &choice.options,
-            global_header,
         };
         match VideoEncoder::new(pool, &config) {
             Ok(encoder) => return Ok((encoder, choice)),
@@ -328,78 +371,48 @@ impl Capture {
 
 fn encode(
     mut encoder: VideoEncoder,
-    stream: usize,
     frames: Receiver<(EncoderFrame, i64)>,
-    packets: SyncSender<StreamPacket>,
+    packets: SyncSender<Message>,
 ) -> Result<()> {
     let _priority = RealtimeThread::enter();
     for (mut frame, slot) in frames {
         encoder.send(&mut frame, slot)?;
-        if !forward(&mut encoder, stream, &packets)? {
-            // The writer has failed and reports why.
-            return Ok(());
-        }
+        forward(&mut encoder, &packets)?;
     }
     encoder.end()?;
-    forward(&mut encoder, stream, &packets)?;
-    Ok(())
+    forward(&mut encoder, &packets)
 }
 
-/// Passes on every packet that is ready; false when nobody takes them any more.
-fn forward(
-    encoder: &mut VideoEncoder,
-    stream: usize,
-    packets: &SyncSender<StreamPacket>,
-) -> Result<bool> {
+/// Passes on every packet that is ready.
+fn forward(encoder: &mut VideoEncoder, packets: &SyncSender<Message>) -> Result<()> {
     while let Some(packet) = encoder.receive()? {
-        if packets.send((stream, packet)).is_err() {
-            return Ok(false);
-        }
+        let _ = packets.send(Message::Packet(VIDEO, packet));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Records every sound track into its stream. `encoders` are in the order of [`TRACKS`].
 fn record_audio(
     config: AudioConfig,
-    mut encoders: Vec<(usize, AudioEncoder)>,
+    mut encoders: Vec<AudioEncoder>,
     begun: mpsc::Sender<Instant>,
     stop: &AtomicBool,
-    packets: SyncSender<StreamPacket>,
+    packets: SyncSender<Message>,
 ) -> Result<AudioStats> {
     let begin = || {
         let (start, origin) = (Instant::now(), audio::now());
         let _ = begun.send(start);
         origin
     };
-    // When the writer has failed, packets go nowhere; it reports why, and the recording is about
-    // to be stopped.
+    let send = |track: usize, packet| {
+        let _ = packets.send(Message::Packet(VIDEO + 1 + track, packet));
+        Ok(())
+    };
     let stats = tracks::record(config, begin, stop, |track, samples| {
-        let (stream, encoder) = &mut encoders[track];
-        encoder.encode(samples, |packet| {
-            let _ = packets.send((*stream, packet));
-            Ok(())
-        })
+        encoders[track].encode(samples, |packet| send(track, packet))
     })?;
-    for (stream, encoder) in encoders {
-        encoder.finish(|packet| {
-            let _ = packets.send((stream, packet));
-            Ok(())
-        })?;
+    for (track, encoder) in encoders.into_iter().enumerate() {
+        encoder.finish(|packet| send(track, packet))?;
     }
     Ok(stats)
-}
-
-/// Writes until everyone who sends packets hangs up, then completes the file. Returns the bytes
-/// of video.
-fn write(mut muxer: Muxer, video: usize, packets: Receiver<StreamPacket>) -> Result<u64> {
-    let mut bytes = 0;
-    for (stream, mut packet) in packets {
-        if stream == video {
-            bytes += packet.size() as u64;
-        }
-        muxer.write(stream, &mut packet)?;
-    }
-    muxer.finish()?;
-    Ok(bytes)
 }

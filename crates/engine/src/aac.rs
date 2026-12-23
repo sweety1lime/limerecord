@@ -21,7 +21,7 @@ pub struct AudioEncoder {
 }
 
 impl AudioEncoder {
-    pub fn new(global_header: bool) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let codec = Codec::open("aac", |context| {
             context.sample_rate = SAMPLE_RATE as i32;
             context.sample_fmt = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
@@ -31,9 +31,7 @@ impl AudioEncoder {
                 den: SAMPLE_RATE as i32,
             };
             unsafe { ff::av_channel_layout_default(&mut context.ch_layout, CHANNELS as i32) };
-            if global_header {
-                context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-            }
+            context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             Ok(())
         })?;
         Ok(Self {
@@ -124,7 +122,7 @@ mod tests {
     #[test]
     fn packets_cover_the_whole_track() {
         const LENGTH: usize = 48_000 + 123;
-        let mut encoder = AudioEncoder::new(true).unwrap();
+        let mut encoder = AudioEncoder::new().unwrap();
         let tone: Vec<f32> = (0..LENGTH)
             .flat_map(|i| [(i as f32 * 0.13).sin() * 0.5; 2])
             .collect();

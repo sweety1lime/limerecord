@@ -21,8 +21,6 @@ pub struct EncoderConfig<'a> {
     pub keyframe_interval: u32,
     /// Options for the encoder as FFmpeg names them (`rc` = `cqp`, `qp_i` = `22`...).
     pub options: &'a [(String, String)],
-    /// Put codec headers in extradata rather than in the stream, as MP4 and Matroska require.
-    pub global_header: bool,
 }
 
 /// An encoder with its settings, both as FFmpeg names them.
@@ -207,9 +205,8 @@ impl VideoEncoder {
             context.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             context.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
             context.chroma_sample_location = ff::AVChromaLocation::AVCHROMA_LOC_LEFT;
-            if config.global_header {
-                context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-            }
+            // MP4 and Matroska want codec headers in the file header, not in the stream.
+            context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             context.hw_frames_ctx = unsafe { ff::av_buffer_ref(pool.frames) };
 
             for (key, value) in config.options {
@@ -288,6 +285,61 @@ impl Drop for FramePool {
 impl Packet {
     pub fn size(&self) -> usize {
         unsafe { (*self.packet).size as usize }
+    }
+
+    /// A packet with a copy of `data`.
+    pub(crate) fn from_parts(
+        data: &[u8],
+        pts: i64,
+        dts: i64,
+        duration: i64,
+        key: bool,
+    ) -> Result<Self> {
+        let mut packet = Self {
+            packet: unsafe { ff::av_packet_alloc() },
+        };
+        if packet.packet.is_null() {
+            return Err(Error::Unsupported("cannot allocate a packet".into()));
+        }
+        check("av_new_packet", unsafe {
+            ff::av_new_packet(packet.packet, data.len() as i32)
+        })?;
+        let raw = packet.raw();
+        // SAFETY: av_new_packet allocated as many bytes as asked for.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), raw.data, data.len()) };
+        (raw.pts, raw.dts, raw.duration) = (pts, dts, duration);
+        if key {
+            raw.flags |= ff::AV_PKT_FLAG_KEY as i32;
+        }
+        Ok(packet)
+    }
+
+    /// Another reference to the same data with timestamps of its own.
+    pub(crate) fn share(&self) -> Result<Self> {
+        let packet = unsafe { ff::av_packet_clone(self.packet) };
+        if packet.is_null() {
+            return Err(Error::Unsupported("cannot allocate a packet".into()));
+        }
+        Ok(Self { packet })
+    }
+
+    pub(crate) fn data(&self) -> &[u8] {
+        let raw = self.view();
+        if raw.size == 0 {
+            return &[];
+        }
+        // SAFETY: a packet with a size holds that many bytes.
+        unsafe { std::slice::from_raw_parts(raw.data, raw.size as usize) }
+    }
+
+    /// Whether decoding can begin here.
+    pub(crate) fn is_key(&self) -> bool {
+        self.view().flags & ff::AV_PKT_FLAG_KEY as i32 != 0
+    }
+
+    pub(crate) fn view(&self) -> &ff::AVPacket {
+        // SAFETY: the packet is allocated for as long as this value lives.
+        unsafe { &*self.packet }
     }
 
     pub(crate) fn raw(&mut self) -> &mut ff::AVPacket {

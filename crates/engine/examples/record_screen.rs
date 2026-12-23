@@ -6,7 +6,7 @@
 //! cargo run --release --example record_screen -- --list
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
@@ -15,7 +15,8 @@ use limerecord_engine::audio::tracks::{AudioConfig, AudioStats, TRACKS};
 use limerecord_engine::audio::worker;
 use limerecord_engine::d3d::displays;
 use limerecord_engine::encode::{EncoderChoice, set_ffmpeg_log_level};
-use limerecord_engine::recorder::{Recorder, RecorderConfig, Recording};
+use limerecord_engine::output::SavedFile;
+use limerecord_engine::recorder::{Recorder, RecorderConfig, Session};
 use limerecord_engine::usage::{Usage, UsageMonitor};
 
 const USAGE: &str = "\
@@ -146,9 +147,10 @@ fn main() -> Result<()> {
         display: display.clone(),
         fps: options.fps,
         encoder: options.encoder(),
-        path: out.clone(),
         audio: options.audio.clone(),
+        replay: None,
     })?;
+    recorder.start_recording(&out)?;
     let monitor = UsageMonitor::start()?;
     let settings: Vec<String> = recorder
         .encoder
@@ -176,17 +178,19 @@ fn main() -> Result<()> {
     while Instant::now() < until && recorder.is_running() {
         thread::sleep(Duration::from_millis(20));
     }
-    let recording = recorder.finish()?;
-    report(&out, &options, &recording, &monitor.finish()?)
+    let saved = recorder.stop_recording()?.wait();
+    let session = recorder.finish()?;
+    report(&saved?, &options, &session, &monitor.finish()?)
 }
 
-fn report(out: &Path, options: &Options, recording: &Recording, usage: &Usage) -> Result<()> {
-    let stats = &recording.capture;
+fn report(saved: &SavedFile, options: &Options, session: &Session, usage: &Usage) -> Result<()> {
+    let stats = &session.capture;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     println!(
-        "Saved {} ({:.1} MB)",
-        out.display(),
-        fs::metadata(out)?.len() as f64 / 1e6
+        "Saved {} ({:.1} s, {:.1} MB)",
+        saved.path.display(),
+        saved.length.as_secs_f64(),
+        fs::metadata(&saved.path)?.len() as f64 / 1e6
     );
     println!(
         "  frames: {} due, {} late, {} dropped; desktop images: {} new, {} unchanged, {} unavailable",
@@ -201,10 +205,10 @@ fn report(out: &Path, options: &Options, recording: &Recording, usage: &Usage) -
     );
     println!(
         "  video bitrate: {:.1} Mbit/s",
-        recording.bytes as f64 * 8.0 * options.fps as f64 / stats.slots.max(1) as f64 / 1e6
+        saved.video_bytes as f64 * 8.0 / saved.length.as_secs_f64().max(0.001) / 1e6
     );
 
-    if let Some(audio) = &recording.audio {
+    if let Some(audio) = &session.audio {
         report_audio(audio);
     }
 

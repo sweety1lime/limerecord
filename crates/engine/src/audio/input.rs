@@ -1,5 +1,5 @@
-//! The sound of one application, or of everything but it, through the process loopback mode of
-//! WASAPI. It works without drivers and without touching the application's process.
+//! Sound from Windows: of one application or of everything but it, through the process loopback
+//! mode of WASAPI, which needs no drivers and does not touch the application; and of a microphone.
 
 use std::mem::{ManuallyDrop, size_of};
 use std::ptr;
@@ -15,14 +15,17 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    IAudioCaptureClient, IAudioClient, IMMDevice,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl,
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    IAgileObject, IAgileObject_Impl,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
@@ -31,12 +34,16 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, Interface, Owned, PCWSTR, Ref, implement, w};
 
-use super::{CHANNELS, wave_format};
+use super::layout::Layout;
+use super::{CHANNELS, WAVE_FORMAT_EXTENSIBLE, wave_format};
 use crate::{Error, Result};
 
 /// How much audio WASAPI holds for us, in 100 ns units. A capture thread that the system keeps
 /// waiting for less than this loses nothing.
-const BUFFER_DURATION: i64 = 1_000_000;
+const BUFFER_DURATION: i64 = 2_000_000;
+
+/// Samples 40 dB above full scale and more are not sound.
+const GARBAGE: f32 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackMode {
@@ -46,16 +53,22 @@ pub enum LoopbackMode {
     Exclude,
 }
 
-pub struct ProcessLoopback {
+pub struct AudioInput {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     ready: Owned<HANDLE>,
+    layout: Layout,
+    stereo: Vec<f32>,
 }
 
+// SAFETY: the interfaces belong to the multithreaded apartment, which every thread prepared with
+// AudioThread::enter shares.
+unsafe impl Send for AudioInput {}
+
 pub struct Packet<'a> {
-    /// Interleaved stereo samples, or `None` when the packet is silence.
-    pub samples: Option<&'a [f32]>,
-    pub frames: u32,
+    /// Interleaved stereo.
+    pub samples: &'a [f32],
+    pub silent: bool,
     /// When the first frame was captured, in 100 ns units of the performance counter, unless
     /// WASAPI could not tell.
     pub position: Option<i64>,
@@ -68,14 +81,20 @@ pub struct AudioThread {
 
 impl AudioThread {
     pub fn enter() -> Result<Self> {
-        // Audio clients live in the multithreaded apartment; the activation callback arrives on a
-        // thread of its own.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        let mut thread = Self::background()?;
         let mut task = 0;
         // The multimedia scheduler keeps a busy game from starving the capture. Capture still
         // works without it, as on systems where the scheduler service is turned off.
-        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok();
-        Ok(Self { mmcss })
+        thread.mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok();
+        Ok(thread)
+    }
+
+    /// For threads that only look for sources and open them.
+    pub fn background() -> Result<Self> {
+        // Audio clients live in the multithreaded apartment; the activation callback arrives on a
+        // thread of its own.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self { mmcss: None })
     }
 }
 
@@ -90,10 +109,21 @@ impl Drop for AudioThread {
     }
 }
 
-impl ProcessLoopback {
+impl AudioInput {
     /// Connects to the sound of process `pid` and its children, or of everything else. Call on a
     /// thread prepared with [`AudioThread::enter`]; the process does not have to be playing yet.
-    pub fn new(pid: u32, mode: LoopbackMode) -> Result<Self> {
+    ///
+    /// `layout` should be that of the device the sound goes to. Then its channels arrive as they
+    /// are; asked for fewer, Windows folds them down and lowers the level.
+    pub fn process(pid: u32, mode: LoopbackMode, layout: Layout) -> Result<Self> {
+        match Self::activate_process(pid, mode, layout) {
+            // Windows refuses more channels than the device has.
+            Err(_) if layout != Layout::STEREO => Self::activate_process(pid, mode, Layout::STEREO),
+            result => result,
+        }
+    }
+
+    fn activate_process(pid: u32, mode: LoopbackMode, layout: Layout) -> Result<Self> {
         let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -147,17 +177,28 @@ impl ProcessLoopback {
             .expect("activation succeeded without an interface")
             .cast()?;
 
-        let format = wave_format();
+        Self::initialize(client, AUDCLNT_STREAMFLAGS_LOOPBACK, layout)
+    }
+
+    /// Connects to a recording device such as a microphone.
+    pub fn device(device: &IMMDevice) -> Result<Self> {
+        let layout = device_layout(device)?;
+        let client = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        Self::initialize(client, 0, layout)
+    }
+
+    fn initialize(client: IAudioClient, flags: u32, layout: Layout) -> Result<Self> {
+        let format = wave_format(layout);
         let ready = unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK
+                flags
                     | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 BUFFER_DURATION,
                 0,
-                &format,
+                &format as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX,
                 None,
             )?;
             let ready = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
@@ -169,7 +210,14 @@ impl ProcessLoopback {
             client,
             capture,
             ready,
+            layout,
+            stereo: Vec::new(),
         })
+    }
+
+    /// The channels the sound arrives in before it is folded down to stereo.
+    pub fn layout(&self) -> Layout {
+        self.layout
     }
 
     pub fn start(&self) -> Result<()> {
@@ -205,16 +253,29 @@ impl ProcessLoopback {
             };
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let timed = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
-            let packet = Packet {
-                // SAFETY: the buffer holds `frames` frames in the format asked for in new() and
-                // stays valid until ReleaseBuffer.
-                samples: (!silent).then(|| unsafe {
+            self.stereo.clear();
+            if silent {
+                self.stereo.resize(frames as usize * CHANNELS as usize, 0.0);
+            } else {
+                // SAFETY: the buffer holds `frames` frames in the format asked for in
+                // initialize() and stays valid until ReleaseBuffer.
+                let samples = unsafe {
                     std::slice::from_raw_parts(
                         data as *const f32,
-                        frames as usize * CHANNELS as usize,
+                        frames as usize * self.layout.channels as usize,
                     )
-                }),
-                frames,
+                };
+                self.layout.fold(samples, &mut self.stereo);
+                // A broken program can play anything; the encoder refuses NaN and huge values.
+                for sample in &mut self.stereo {
+                    if sample.is_nan() || sample.abs() > GARBAGE {
+                        *sample = 0.0;
+                    }
+                }
+            }
+            let packet = Packet {
+                samples: &self.stereo,
+                silent,
                 position: timed.then_some(position as i64),
             };
             let delivered = sink(packet);
@@ -222,6 +283,22 @@ impl ProcessLoopback {
             delivered?;
         }
         Ok(())
+    }
+}
+
+/// The channels a device works with.
+pub fn device_layout(device: &IMMDevice) -> Result<Layout> {
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let format = client.GetMixFormat()?;
+        let channels = (*format).nChannels;
+        let mask = if (*format).wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+            (*(format as *const WAVEFORMATEXTENSIBLE)).dwChannelMask
+        } else {
+            0
+        };
+        CoTaskMemFree(Some(format as *const _));
+        Ok(Layout::new(channels, mask))
     }
 }
 

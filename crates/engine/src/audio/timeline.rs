@@ -1,71 +1,116 @@
-//! Placing captured packets at the time they were captured.
+//! Placing captured sound at the time it was captured.
 
-use super::SAMPLE_RATE;
+use super::resample::Resampler;
+use super::{CHANNELS, SAMPLE_RATE};
 
-/// How far a packet may stray from the end of what is written before the timeline corrects it.
-/// Timestamps jitter slightly, and every correction is an audible click.
-const TOLERANCE: i64 = SAMPLE_RATE as i64 / 100;
+/// How far a packet may stray from its place before it is moved there at once, in frames: 30 ms.
+/// Moving is an audible click, so it is kept for real gaps; less than that is caught up smoothly.
+const JUMP: i64 = SAMPLE_RATE as i64 * 30 / 1000;
+/// The smooth correction starts at a drift of 2 ms and ends below 0.2 ms.
+const START_CORRECTING: f64 = SAMPLE_RATE as f64 * 0.002;
+const STOP_CORRECTING: f64 = SAMPLE_RATE as f64 * 0.0002;
+/// The strongest correction, 0.2%: three hundredths of a semitone, which nobody hears.
+const MAX_CORRECTION: f64 = 0.002;
 
-/// The frames of one track, counted from the moment recording started.
+/// One source of sound on the time axis of the recording, which counts frames from its start.
 ///
 /// Packets go where their timestamps say rather than back to back. The first packet arrives some
 /// time after the start, a capture thread that falls behind loses audio, and the sound card's clock
 /// drifts from the system's; written back to back, the track would slide out of step with the
-/// video in each case. Gaps are filled with silence and overlaps dropped.
+/// video in each case.
 pub struct Timeline {
-    start: i64,
-    written: u64,
-}
-
-/// What to do with a packet so that it lands at its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Placement {
-    /// Frames of silence to write before the packet.
-    pub silence: u64,
-    /// Frames to drop from the start of the packet because they overlap what is already written.
-    pub skip: u32,
+    origin: i64,
+    /// Where the next output frame goes; `None` before the first packet.
+    next: Option<i64>,
+    resampler: Resampler,
+    /// How far packets have lately been ahead of their place, in frames. Timestamps jitter, so
+    /// this is an average over about a second.
+    drift: f64,
+    correcting: bool,
+    /// Whether the latest packet was digital silence, where a jump cannot be heard.
+    quiet: bool,
+    /// Times a gap or an overlap in the middle of sound was corrected with a jump.
+    pub jumps: u64,
 }
 
 impl Timeline {
-    /// `start` is in 100 ns units of the performance counter, like packet timestamps.
-    pub fn new(start: i64) -> Self {
-        Self { start, written: 0 }
+    /// `origin` is in 100 ns units of the performance counter, like packet timestamps.
+    pub fn new(origin: i64) -> Self {
+        Self {
+            origin,
+            next: None,
+            resampler: Resampler::default(),
+            drift: 0.0,
+            correcting: false,
+            quiet: false,
+            jumps: 0,
+        }
     }
 
-    /// Places a packet of `frames` frames whose first frame was captured at `position`. A packet
-    /// without a timestamp follows the previous one.
-    pub fn place(&mut self, position: Option<i64>, frames: u32) -> Placement {
-        let mut placement = Placement {
-            silence: 0,
-            skip: 0,
-        };
-        if let Some(position) = position {
-            let drift = self.frame_at(position) - self.written as i64;
-            if drift > TOLERANCE {
-                placement.silence = drift as u64;
-            } else if drift < -TOLERANCE {
-                placement.skip = (-drift).min(frames as i64) as u32;
+    /// Takes a packet of interleaved stereo whose first frame was captured at `time`, puts what
+    /// is ready to be written into `out` and returns where it goes. That is negative for sound
+    /// from before the recording. Consecutive calls never overlap. A packet without a timestamp
+    /// follows the previous one.
+    pub fn place(&mut self, time: Option<i64>, mut samples: &[f32], out: &mut Vec<f32>) -> i64 {
+        out.clear();
+        if let Some(time) = time {
+            let target = self.frame_at(time);
+            match self.next {
+                None => self.next = Some(target),
+                Some(next) => {
+                    let error = target as f64 - (next as f64 + self.resampler.pending());
+                    // Windows interrupts the capture of a program with 30 ms of silence whenever
+                    // the program opens or closes a stream, and timestamps move on at the end.
+                    let limit = if self.quiet {
+                        START_CORRECTING
+                    } else {
+                        JUMP as f64
+                    };
+                    if error.abs() > limit {
+                        self.jumps += !self.quiet as u64;
+                        self.resampler = Resampler::default();
+                        (self.drift, self.correcting) = (0.0, false);
+                        // Sound that belongs before the end of what is written is dropped.
+                        let overlap = (next - target).max(0) as usize;
+                        samples = &samples[(overlap * CHANNELS as usize).min(samples.len())..];
+                        self.next = Some(target.max(next));
+                    } else {
+                        let weight =
+                            (samples.len() / CHANNELS as usize) as f64 / SAMPLE_RATE as f64;
+                        self.drift += (error - self.drift) * weight.min(1.0);
+                    }
+                }
             }
         }
-        self.written += placement.silence + (frames - placement.skip) as u64;
-        placement
+        self.quiet = samples.iter().all(|&sample| sample == 0.0);
+        let next = self.next.unwrap_or(0);
+
+        self.correcting = self.drift.abs()
+            > if self.correcting {
+                STOP_CORRECTING
+            } else {
+                START_CORRECTING
+            };
+        // Close the distance within some five seconds.
+        let correction = if self.correcting {
+            (self.drift / (5.0 * SAMPLE_RATE as f64)).clamp(-MAX_CORRECTION, MAX_CORRECTION)
+        } else {
+            0.0
+        };
+        self.resampler.process(samples, 1.0 - correction, out);
+        self.next = Some(next + (out.len() / CHANNELS as usize) as i64);
+        next
     }
 
-    /// Frames of silence that take the track up to `end`.
-    pub fn pad_to(&mut self, end: i64) -> u64 {
-        let missing = (self.frame_at(end) - self.written as i64).max(0) as u64;
-        self.written += missing;
-        missing
+    /// The frame of the recording that belongs to `time`.
+    pub fn frame_at(&self, time: i64) -> i64 {
+        frames_between(self.origin, time)
     }
+}
 
-    /// Frames written so far, silence included.
-    pub fn frames(&self) -> u64 {
-        self.written
-    }
-
-    fn frame_at(&self, time: i64) -> i64 {
-        (time - self.start) * SAMPLE_RATE as i64 / 10_000_000
-    }
+/// Frames from `origin` to `time`, both in 100 ns units.
+pub fn frames_between(origin: i64, time: i64) -> i64 {
+    (time - origin) * SAMPLE_RATE as i64 / 10_000_000
 }
 
 #[cfg(test)]
@@ -73,113 +118,125 @@ mod tests {
     use super::*;
 
     /// 100 ns units per frame are not a whole number, so tests use 10 ms packets of 480 frames.
-    const PACKET: u32 = 480;
+    const PACKET: usize = 480;
     const PACKET_TIME: i64 = 100_000;
-    const START: i64 = 5_000_000_000;
+    const ORIGIN: i64 = 5_000_000_000;
 
-    #[test]
-    fn back_to_back_packets_need_no_correction() {
-        let mut timeline = Timeline::new(START);
-        for i in 0..100 {
-            let placement = timeline.place(Some(START + i * PACKET_TIME), PACKET);
-            assert_eq!(
-                placement,
-                Placement {
-                    silence: 0,
-                    skip: 0
-                }
-            );
+    /// Feeds packets of a rising ramp (frame `n` has the value `n`) at the given times and
+    /// returns the pieces that come out.
+    fn feed(timeline: &mut Timeline, times: &[Option<i64>]) -> Vec<(i64, Vec<f32>)> {
+        let mut value = 0.0;
+        times
+            .iter()
+            .map(|&time| {
+                let samples: Vec<f32> = (0..PACKET)
+                    .flat_map(|_| {
+                        value += 1.0;
+                        [value - 1.0; 2]
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                let at = timeline.place(time, &samples, &mut out);
+                (at, out)
+            })
+            .collect()
+    }
+
+    fn assert_no_overlap(pieces: &[(i64, Vec<f32>)]) {
+        for pair in pieces.windows(2) {
+            assert!(pair[1].0 >= pair[0].0 + pair[0].1.len() as i64 / 2);
         }
-        assert_eq!(timeline.frames(), 100 * PACKET as u64);
     }
 
     #[test]
-    fn a_pause_becomes_silence() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START), PACKET);
-        // Nothing arrived for a second after the first packet.
-        let placement = timeline.place(Some(START + PACKET_TIME + 10_000_000), PACKET);
-        assert_eq!(
-            placement,
-            Placement {
-                silence: 48_000,
-                skip: 0
+    fn steady_packets_pass_unchanged() {
+        let mut timeline = Timeline::new(ORIGIN);
+        let times: Vec<_> = (0..100).map(|i| Some(ORIGIN + i * PACKET_TIME)).collect();
+        for (at, out) in feed(&mut timeline, &times) {
+            for (i, frame) in out.chunks_exact(2).enumerate() {
+                assert_eq!(frame[0], (at + i as i64) as f32);
             }
-        );
-        assert_eq!(timeline.frames(), 48_000 + 2 * PACKET as u64);
+        }
+        assert_eq!(timeline.jumps, 0);
     }
 
     #[test]
-    fn sound_that_starts_late_starts_late() {
-        let mut timeline = Timeline::new(START);
-        let placement = timeline.place(Some(START + 5_000_000), PACKET);
-        assert_eq!(placement.silence, 24_000);
+    fn sound_starts_when_it_was_captured() {
+        let late = feed(&mut Timeline::new(ORIGIN), &[Some(ORIGIN + 5_000_000)]);
+        assert_eq!(late[0].0, 24_000);
+        let early = feed(&mut Timeline::new(ORIGIN), &[Some(ORIGIN - PACKET_TIME)]);
+        assert_eq!(early[0].0, -(PACKET as i64));
     }
 
     #[test]
-    fn jitter_is_left_alone() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START), PACKET);
-        // 2 ms late, then 2 ms early.
-        assert_eq!(
-            timeline
-                .place(Some(START + PACKET_TIME + 20_000), PACKET)
-                .silence,
-            0
-        );
-        assert_eq!(
-            timeline
-                .place(Some(START + 2 * PACKET_TIME - 20_000), PACKET)
-                .skip,
-            0
-        );
+    fn a_pause_stays_a_pause() {
+        let mut timeline = Timeline::new(ORIGIN);
+        let resumed = ORIGIN + PACKET_TIME + 10_000_000;
+        let pieces = feed(&mut timeline, &[Some(ORIGIN), Some(resumed)]);
+        assert_eq!(pieces[1].0, 48_000 + PACKET as i64);
+        assert_eq!(pieces[1].1[0], PACKET as f32);
+        assert_eq!(timeline.jumps, 1);
+    }
+
+    #[test]
+    fn gaps_after_silence_are_closed_at_once() {
+        let mut timeline = Timeline::new(ORIGIN);
+        let mut out = Vec::new();
+        let sound = [0.5; PACKET * 2];
+        timeline.place(Some(ORIGIN), &sound, &mut out);
+        timeline.place(Some(ORIGIN + PACKET_TIME), &[0.0; PACKET * 2], &mut out);
+        let resumed = ORIGIN + 2 * PACKET_TIME + 150_000;
+        let at = timeline.place(Some(resumed), &sound, &mut out);
+        assert_eq!(at, timeline.frame_at(resumed));
+        assert_eq!(out[0], 0.5);
+        assert_eq!(timeline.jumps, 0);
     }
 
     #[test]
     fn overlap_is_dropped() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START), 10 * PACKET);
-        // Starts 50 ms before the end of what is written.
-        let placement = timeline.place(Some(START + 5 * PACKET_TIME), 10 * PACKET);
-        assert_eq!(
-            placement,
-            Placement {
-                silence: 0,
-                skip: 5 * PACKET
-            }
-        );
-        assert_eq!(timeline.frames(), 15 * PACKET as u64);
-    }
-
-    #[test]
-    fn a_packet_older_than_the_track_is_dropped_whole() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START), 100 * PACKET);
-        let placement = timeline.place(Some(START), PACKET);
-        assert_eq!(placement.skip, PACKET);
-        assert_eq!(timeline.frames(), 100 * PACKET as u64);
+        let mut timeline = Timeline::new(ORIGIN);
+        let mut times: Vec<_> = (0..10).map(|i| Some(ORIGIN + i * PACKET_TIME)).collect();
+        // The sixth packet's time again: far behind what is already written.
+        times.push(Some(ORIGIN + 5 * PACKET_TIME));
+        let pieces = feed(&mut timeline, &times);
+        assert_no_overlap(&pieces);
+        assert!(pieces[10].1.is_empty());
     }
 
     #[test]
     fn untimed_packets_follow_on() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START + 10_000_000), PACKET);
-        assert_eq!(
-            timeline.place(None, PACKET),
-            Placement {
-                silence: 0,
-                skip: 0
-            }
-        );
-        assert_eq!(timeline.frames(), 48_000 + 2 * PACKET as u64);
+        let mut timeline = Timeline::new(ORIGIN);
+        let pieces = feed(&mut timeline, &[Some(ORIGIN + 10_000_000), None]);
+        assert_eq!(pieces[1].0, pieces[0].0 + pieces[0].1.len() as i64 / 2);
     }
 
     #[test]
-    fn padding_reaches_the_end_and_never_goes_back() {
-        let mut timeline = Timeline::new(START);
-        timeline.place(Some(START), PACKET);
-        assert_eq!(timeline.pad_to(START + 10_000_000), 48_000 - PACKET as u64);
-        assert_eq!(timeline.pad_to(START + 5_000_000), 0);
-        assert_eq!(timeline.frames(), 48_000);
+    fn jitter_is_left_alone() {
+        let mut timeline = Timeline::new(ORIGIN);
+        let times: Vec<_> = (0..400)
+            .map(|i| Some(ORIGIN + i * PACKET_TIME + [20_000, -20_000][i as usize % 2]))
+            .collect();
+        feed(&mut timeline, &times);
+        assert_eq!(timeline.jumps, 0);
+        assert!(!timeline.correcting);
+    }
+
+    #[test]
+    fn a_drifting_clock_is_followed_without_jumps() {
+        // A sound card that runs 0.05% off: 1.8 s after an hour, 30 ms after a minute.
+        for speed in [1.0005, 0.9995] {
+            let mut timeline = Timeline::new(ORIGIN);
+            let packets = 6_000;
+            let times: Vec<_> = (0..packets)
+                .map(|i| Some(ORIGIN + (i as f64 * PACKET_TIME as f64 * speed) as i64))
+                .collect();
+            let pieces = feed(&mut timeline, &times);
+            assert_no_overlap(&pieces);
+            assert_eq!(timeline.jumps, 0);
+            let (at, _) = pieces.last().unwrap();
+            let want = timeline.frame_at(times[packets - 1].unwrap());
+            let off = (at - want).abs() as f64 / 48.0;
+            assert!(off < 5.0, "{off:.1} ms off after a minute");
+        }
     }
 }

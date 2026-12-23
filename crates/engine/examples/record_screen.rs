@@ -1,7 +1,8 @@
-//! Records a monitor into a video file and reports what the recording cost the machine.
+//! Records a monitor and the sound of its programs into a video file and reports what the recording cost the machine.
 //!
 //! ```text
 //! cargo run --release --example record_screen -- --seconds 10
+//! cargo run --release --example record_screen -- --game GTA5.exe --out clip.mp4
 //! cargo run --release --example record_screen -- --list
 //! ```
 
@@ -10,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use anyhow::{Context, Result, bail};
+use limerecord_engine::audio::tracks::{AudioConfig, AudioStats, TRACKS};
+use limerecord_engine::audio::worker;
 use limerecord_engine::d3d::displays;
 use limerecord_engine::encode::{EncoderChoice, set_ffmpeg_log_level};
 use limerecord_engine::recorder::{Recorder, RecorderConfig, Recording};
@@ -17,6 +20,7 @@ use limerecord_engine::usage::{Usage, UsageMonitor};
 
 const USAGE: &str = "\
 Records a monitor with a hardware encoder and reports the load it caused.
+Sound goes into five tracks: everything mixed, game, voice chat, microphone, the rest.
 
 Usage: record_screen [options]
 
@@ -26,6 +30,9 @@ Usage: record_screen [options]
   --encoder NAME   FFmpeg encoder: hevc_nvenc, h264_amf... (default: by graphics card)
   --opt KEY=VALUE  encoder option, repeat for several; replaces the built-in ones,
                    takes --encoder
+  --game NAME      executable of the game, such as GTA5.exe, for the game track
+  --no-mic         leave the microphone out
+  --no-audio       record without sound
   --out PATH       output file, .mkv or .mp4 (default out/screen-<time>.mkv)
   --list           list monitors and exit
   --verbose        show FFmpeg's debug log
@@ -37,6 +44,7 @@ struct Options {
     display: usize,
     encoder: Option<String>,
     encoder_options: Vec<(String, String)>,
+    audio: Option<AudioConfig>,
     out: Option<PathBuf>,
     list: bool,
     verbose: bool,
@@ -50,10 +58,12 @@ impl Options {
             display: 0,
             encoder: None,
             encoder_options: Vec::new(),
+            audio: None,
             out: None,
             list: false,
             verbose: false,
         };
+        let (mut game, mut microphone, mut sound) = (None, true, true);
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -69,6 +79,9 @@ impl Options {
                         .with_context(|| format!("--opt takes KEY=VALUE, not {pair}"))?;
                     options.encoder_options.push((key.into(), setting.into()));
                 }
+                "--game" => game = Some(value()?),
+                "--no-mic" => microphone = false,
+                "--no-audio" => sound = false,
                 "--out" => options.out = Some(value()?.into()),
                 "--list" => options.list = true,
                 "--verbose" => options.verbose = true,
@@ -85,6 +98,11 @@ impl Options {
         if options.encoder.is_none() && !options.encoder_options.is_empty() {
             bail!("--opt needs --encoder: every encoder has options of its own");
         }
+        options.audio = sound.then(|| AudioConfig {
+            game,
+            microphone,
+            ..Default::default()
+        });
         Ok(options)
     }
 
@@ -98,6 +116,7 @@ impl Options {
 }
 
 fn main() -> Result<()> {
+    worker::init();
     let options = Options::parse()?;
     set_ffmpeg_log_level(options.verbose);
 
@@ -128,6 +147,7 @@ fn main() -> Result<()> {
         fps: options.fps,
         encoder: options.encoder(),
         path: out.clone(),
+        audio: options.audio.clone(),
     })?;
     let monitor = UsageMonitor::start()?;
     let settings: Vec<String> = recorder
@@ -184,6 +204,10 @@ fn report(out: &Path, options: &Options, recording: &Recording, usage: &Usage) -
         recording.bytes as f64 * 8.0 * options.fps as f64 / stats.slots.max(1) as f64 / 1e6
     );
 
+    if let Some(audio) = &recording.audio {
+        report_audio(audio);
+    }
+
     let processors = thread::available_parallelism().map_or(1, |n| n.get());
     let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     println!("Load over {:.1} s:", usage.elapsed.as_secs_f64());
@@ -209,4 +233,29 @@ fn report(out: &Path, options: &Options, recording: &Recording, usage: &Usage) -
         );
     }
     Ok(())
+}
+
+fn report_audio(audio: &AudioStats) {
+    println!("Sound tracks:");
+    for (index, title) in TRACKS.iter().enumerate() {
+        let sources: Vec<String> = audio
+            .sources
+            .iter()
+            .filter(|source| source.track == index)
+            .map(|source| match (&source.error, source.jumps) {
+                (Some(error), _) => format!("{} (failed: {error})", source.name),
+                (None, 0) => format!("{} ({} ch)", source.name, source.channels),
+                (None, n) => format!("{} ({} ch, {n} gaps)", source.name, source.channels),
+            })
+            .collect();
+        let peak = match audio.peaks[index] {
+            0.0 => "silent".into(),
+            peak => format!("{:.1} dBFS", 20.0 * peak.log10()),
+        };
+        println!(
+            "  {} {title:<11} peak {peak:<11} {}",
+            index + 1,
+            sources.join(", ")
+        );
+    }
 }

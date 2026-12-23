@@ -4,6 +4,7 @@
 //! texture, a shader converts it to NV12 inside a texture the encoder owns, and the hardware
 //! encoder reads it from there. Only compressed packets reach system memory.
 
+pub mod aac;
 pub mod audio;
 pub mod convert;
 pub mod d3d;

@@ -6,7 +6,8 @@ use std::ptr;
 
 use limerecord_ffmpeg_sys as ff;
 
-use crate::encode::{Packet, VideoEncoder, c_string};
+use crate::aac::AudioEncoder;
+use crate::encode::{Codec, Packet, VideoEncoder, c_string};
 use crate::error::check;
 use crate::{Error, Result};
 
@@ -49,8 +50,23 @@ impl Muxer {
         unsafe { (*(*self.context).oformat).flags & ff::AVFMT_GLOBALHEADER as i32 != 0 }
     }
 
-    /// Adds a stream carrying `encoder`'s output and returns its index.
-    pub fn add_stream(&mut self, encoder: &VideoEncoder) -> Result<usize> {
+    /// Adds the video stream and returns its index.
+    pub fn add_video(&mut self, encoder: &VideoEncoder) -> Result<usize> {
+        self.add_stream(encoder.codec(), None, true)
+    }
+
+    /// Adds a sound track and returns its index. Players start with the default one.
+    pub fn add_audio(
+        &mut self,
+        encoder: &AudioEncoder,
+        title: &str,
+        default: bool,
+    ) -> Result<usize> {
+        self.add_stream(encoder.codec(), Some(title), default)
+    }
+
+    fn add_stream(&mut self, codec: &Codec, title: Option<&str>, default: bool) -> Result<usize> {
+        let context = codec.context();
         unsafe {
             let stream = ff::avformat_new_stream(self.context, ptr::null());
             if stream.is_null() {
@@ -58,20 +74,33 @@ impl Muxer {
             }
             check(
                 "avcodec_parameters_from_context",
-                ff::avcodec_parameters_from_context((*stream).codecpar, encoder.codec_context()),
+                ff::avcodec_parameters_from_context((*stream).codecpar, context),
             )?;
-            (*stream).time_base = encoder.time_base();
+            (*stream).time_base = context.time_base;
             // Matroska rounds timestamps to milliseconds, so without this players and editors
             // guess 62.5 fps for 60.
-            (*stream).avg_frame_rate = (*encoder.codec_context()).framerate;
+            (*stream).avg_frame_rate = context.framerate;
+            if default {
+                (*stream).disposition |= ff::AV_DISPOSITION_DEFAULT as i32;
+            }
+            if let Some(title) = title {
+                let title = c_string(title)?;
+                // Matroska and MP4 keep the name in different places; some editors read only the
+                // handler of an MP4.
+                for key in [c"title", c"handler_name"] {
+                    check(
+                        "av_dict_set",
+                        ff::av_dict_set(&mut (*stream).metadata, key.as_ptr(), title.as_ptr(), 0),
+                    )?;
+                }
+            }
             // FFmpeg marks HEVC in MP4 as `hev1` by default, which Apple's players refuse.
             let format = CStr::from_ptr((*(*self.context).oformat).name);
-            if format == c"mp4" && (*(*stream).codecpar).codec_id == ff::AVCodecID::AV_CODEC_ID_HEVC
-            {
+            if format == c"mp4" && context.codec_id == ff::AVCodecID::AV_CODEC_ID_HEVC {
                 (*(*stream).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1");
             }
         }
-        self.source_time_bases.push(encoder.time_base());
+        self.source_time_bases.push(context.time_base);
         Ok(self.source_time_bases.len() - 1)
     }
 

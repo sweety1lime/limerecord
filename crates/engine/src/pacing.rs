@@ -20,8 +20,12 @@ pub struct FrameClock {
     fps: u32,
 }
 
+// SAFETY: a timer handle can be used from any thread of the process.
+unsafe impl Send for FrameClock {}
+
 impl FrameClock {
-    pub fn new(fps: u32) -> Result<Self> {
+    /// Frame 0 is due at `start`.
+    pub fn new(fps: u32, start: Instant) -> Result<Self> {
         let timer = unsafe {
             Owned::new(CreateWaitableTimerExW(
                 None,
@@ -30,11 +34,7 @@ impl FrameClock {
                 TIMER_ALL_ACCESS.0,
             )?)
         };
-        Ok(Self {
-            timer,
-            start: Instant::now(),
-            fps,
-        })
+        Ok(Self { timer, start, fps })
     }
 
     /// When frame `index` is due.

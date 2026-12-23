@@ -81,8 +81,13 @@ pub fn default_encoders(vendor: u32) -> Vec<EncoderChoice> {
         .collect()
 }
 
-pub struct VideoEncoder {
+/// An opened FFmpeg encoder of any kind.
+pub(crate) struct Codec {
     context: *mut ff::AVCodecContext,
+}
+
+pub struct VideoEncoder {
+    codec: Codec,
 }
 
 /// NV12 textures on the capture GPU that the converter draws into and the encoder reads in place.
@@ -97,14 +102,14 @@ pub struct EncoderFrame {
     frame: *mut ff::AVFrame,
 }
 
-/// A piece of compressed video.
+/// A piece of compressed video or sound.
 pub struct Packet {
     packet: *mut ff::AVPacket,
 }
 
 // SAFETY: FFmpeg ties none of these to a thread, its buffer pools and reference counts are
 // thread-safe, and the Direct3D device behind them is multithread-protected.
-unsafe impl Send for VideoEncoder {}
+unsafe impl Send for Codec {}
 unsafe impl Send for FramePool {}
 unsafe impl Send for EncoderFrame {}
 unsafe impl Send for Packet {}
@@ -119,90 +124,44 @@ pub fn set_ffmpeg_log_level(verbose: bool) {
     unsafe { ff::av_log_set_level(level as i32) };
 }
 
-impl VideoEncoder {
-    pub fn new(pool: &FramePool, config: &EncoderConfig) -> Result<Self> {
-        let name = c_string(config.encoder)?;
-        let codec = unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) };
+impl Codec {
+    /// Opens the encoder called `name` after `configure` has filled in its settings.
+    pub(crate) fn open(
+        name: &str,
+        configure: impl FnOnce(&mut ff::AVCodecContext) -> Result<()>,
+    ) -> Result<Self> {
+        let name_c = c_string(name)?;
+        let codec = unsafe { ff::avcodec_find_encoder_by_name(name_c.as_ptr()) };
         if codec.is_null() {
             return Err(Error::Unsupported(format!(
-                "this FFmpeg build has no encoder named {}",
-                config.encoder
+                "this FFmpeg build has no encoder named {name}"
             )));
         }
-
-        let mut encoder = Self {
-            context: ptr::null_mut(),
-        };
-
-        unsafe {
-            let context = ff::avcodec_alloc_context3(codec);
-            if context.is_null() {
-                return Err(Error::Unsupported("cannot allocate a codec context".into()));
-            }
-            encoder.context = context;
-            (*context).width = pool.width as i32;
-            (*context).height = pool.height as i32;
-            (*context).time_base = ff::AVRational {
-                num: 1,
-                den: config.fps as i32,
-            };
-            (*context).framerate = ff::AVRational {
-                num: config.fps as i32,
-                den: 1,
-            };
-            (*context).pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_D3D11;
-            (*context).sw_pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
-            (*context).gop_size = config.keyframe_interval as i32;
-            // What the converter produces; written into the stream so players decode the colours right.
-            (*context).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
-            (*context).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            (*context).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
-            (*context).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
-            (*context).chroma_sample_location = ff::AVChromaLocation::AVCHROMA_LOC_LEFT;
-            if config.global_header {
-                (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-            }
-            (*context).hw_frames_ctx = ff::av_buffer_ref(pool.frames);
-
-            for (key, value) in config.options {
-                let (key_c, value_c) = (c_string(key)?, c_string(value)?);
-                let set = ff::av_opt_set(
-                    context as *mut c_void,
-                    key_c.as_ptr(),
-                    value_c.as_ptr(),
-                    ff::AV_OPT_SEARCH_CHILDREN as i32,
-                );
-                if set < 0 {
-                    return Err(Error::Unsupported(format!(
-                        "{} rejected the option {key}={value}",
-                        config.encoder
-                    )));
-                }
-            }
-            check(
-                "avcodec_open2",
-                ff::avcodec_open2(context, codec, ptr::null_mut()),
-            )?;
+        let context = unsafe { ff::avcodec_alloc_context3(codec) };
+        if context.is_null() {
+            return Err(Error::Unsupported("cannot allocate a codec context".into()));
         }
-        Ok(encoder)
+        let this = Self { context };
+        // SAFETY: the context was just allocated and nothing else refers to it.
+        configure(unsafe { &mut *context })?;
+        check("avcodec_open2", unsafe {
+            ff::avcodec_open2(context, codec, ptr::null_mut())
+        })?;
+        Ok(this)
     }
 
-    /// Queues a frame shown at `pts`, counted in frames from the start.
-    pub fn send(&mut self, frame: &mut EncoderFrame, pts: i64) -> Result<()> {
-        unsafe {
-            (*frame.frame).pts = pts;
-            (*frame.frame).duration = 1;
-            check(
-                "avcodec_send_frame",
-                ff::avcodec_send_frame(self.context, frame.frame),
-            )?;
-        }
+    pub(crate) fn send(&mut self, frame: *const ff::AVFrame) -> Result<()> {
+        check("avcodec_send_frame", unsafe {
+            ff::avcodec_send_frame(self.context, frame)
+        })?;
         Ok(())
     }
 
-    /// The next packet the encoder has ready, if any, with timestamps in
-    /// [`time_base`](Self::time_base).
-    pub fn receive(&mut self) -> Result<Option<Packet>> {
+    pub(crate) fn end(&mut self) -> Result<()> {
+        self.send(ptr::null())
+    }
+
+    pub(crate) fn receive(&mut self) -> Result<Option<Packet>> {
         let packet = Packet {
             packet: unsafe { ff::av_packet_alloc() },
         };
@@ -214,26 +173,88 @@ impl VideoEncoder {
         Ok(Some(packet))
     }
 
-    /// Tells the encoder that no frames follow; [`receive`](Self::receive) then gives the rest.
-    pub fn end(&mut self) -> Result<()> {
-        check("avcodec_send_frame", unsafe {
-            ff::avcodec_send_frame(self.context, ptr::null())
-        })?;
-        Ok(())
-    }
-
-    pub fn time_base(&self) -> ff::AVRational {
-        unsafe { (*self.context).time_base }
-    }
-
-    pub(crate) fn codec_context(&self) -> *const ff::AVCodecContext {
-        self.context
+    pub(crate) fn context(&self) -> &ff::AVCodecContext {
+        // SAFETY: the context lives as long as this value.
+        unsafe { &*self.context }
     }
 }
 
-impl Drop for VideoEncoder {
+impl Drop for Codec {
     fn drop(&mut self) {
         unsafe { ff::avcodec_free_context(&mut self.context) };
+    }
+}
+
+impl VideoEncoder {
+    pub fn new(pool: &FramePool, config: &EncoderConfig) -> Result<Self> {
+        let codec = Codec::open(config.encoder, |context| {
+            context.width = pool.width as i32;
+            context.height = pool.height as i32;
+            context.time_base = ff::AVRational {
+                num: 1,
+                den: config.fps as i32,
+            };
+            context.framerate = ff::AVRational {
+                num: config.fps as i32,
+                den: 1,
+            };
+            context.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_D3D11;
+            context.sw_pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            context.gop_size = config.keyframe_interval as i32;
+            // What the converter produces; written into the stream so players decode the colours right.
+            context.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            context.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            context.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            context.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            context.chroma_sample_location = ff::AVChromaLocation::AVCHROMA_LOC_LEFT;
+            if config.global_header {
+                context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+            }
+            context.hw_frames_ctx = unsafe { ff::av_buffer_ref(pool.frames) };
+
+            for (key, value) in config.options {
+                let (key_c, value_c) = (c_string(key)?, c_string(value)?);
+                let set = unsafe {
+                    ff::av_opt_set(
+                        context as *mut ff::AVCodecContext as *mut c_void,
+                        key_c.as_ptr(),
+                        value_c.as_ptr(),
+                        ff::AV_OPT_SEARCH_CHILDREN as i32,
+                    )
+                };
+                if set < 0 {
+                    return Err(Error::Unsupported(format!(
+                        "{} rejected the option {key}={value}",
+                        config.encoder
+                    )));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self { codec })
+    }
+
+    /// Queues a frame shown at `pts`, counted in frames from the start.
+    pub fn send(&mut self, frame: &mut EncoderFrame, pts: i64) -> Result<()> {
+        unsafe {
+            (*frame.frame).pts = pts;
+            (*frame.frame).duration = 1;
+        }
+        self.codec.send(frame.frame)
+    }
+
+    /// The next packet the encoder has ready, if any.
+    pub fn receive(&mut self) -> Result<Option<Packet>> {
+        self.codec.receive()
+    }
+
+    /// Tells the encoder that no frames follow; [`receive`](Self::receive) then gives the rest.
+    pub fn end(&mut self) -> Result<()> {
+        self.codec.end()
+    }
+
+    pub(crate) fn codec(&self) -> &Codec {
+        &self.codec
     }
 }
 

@@ -21,13 +21,14 @@ use std::{env, fs, process};
 use anyhow::{Context, Result, bail};
 use limerecord_engine::audio::wav::WavWriter;
 use limerecord_engine::audio::{
-    self, AudioThread, CHANNELS, LoopbackMode, Packet, ProcessLoopback, SAMPLE_RATE, Timeline,
+    self, AudioInput, AudioThread, CHANNELS, Layout, LoopbackMode, Packet, SAMPLE_RATE, Timeline,
+    frames_between,
 };
 use limerecord_engine::usage::UsageMonitor;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -113,7 +114,7 @@ struct Capture {
     silent_packets: u64,
     untimed_packets: u64,
     silence_added: u64,
-    frames_dropped: u64,
+    jumps: u64,
     frames: u64,
 }
 
@@ -126,7 +127,7 @@ fn capture(
     running: mpsc::Sender<()>,
 ) -> Result<Capture> {
     let _thread = AudioThread::enter()?;
-    let mut loopback = ProcessLoopback::new(pid, mode)?;
+    let mut loopback = AudioInput::process(pid, mode, output_layout())?;
     let mut wav = WavWriter::create(path)?;
     loopback.start()?;
     let start = audio::now();
@@ -138,17 +139,20 @@ fn capture(
     // Nobody listens any more only if the caller has given up waiting.
     let _ = running.send(());
 
+    let mut placed = Vec::new();
     let mut take = |packet: Packet| -> limerecord_engine::Result<()> {
         capture.packets += 1;
-        capture.silent_packets += packet.samples.is_none() as u64;
+        capture.silent_packets += packet.silent as u64;
         capture.untimed_packets += packet.position.is_none() as u64;
-        let placement = timeline.place(packet.position, packet.frames);
-        capture.silence_added += placement.silence;
-        capture.frames_dropped += placement.skip as u64;
-        wav.write_silence(placement.silence)?;
-        match packet.samples {
-            Some(samples) => wav.write(&samples[placement.skip as usize * CHANNELS as usize..])?,
-            None => wav.write_silence((packet.frames - placement.skip) as u64)?,
+        let at = timeline.place(packet.position, packet.samples, &mut placed);
+        // Sound from before the start is left out.
+        let early = (-at).max(0) as usize * CHANNELS as usize;
+        let samples = &placed[early.min(placed.len())..];
+        if !samples.is_empty() {
+            let gap = (at.max(0) as u64).saturating_sub(wav.frames());
+            capture.silence_added += gap;
+            wav.write_silence(gap)?;
+            wav.write(samples)?;
         }
         Ok(())
     };
@@ -159,7 +163,9 @@ fn capture(
     loopback.read(Duration::ZERO, &mut take)?;
     loopback.stop()?;
     capture.end = audio::now();
-    wav.write_silence(timeline.pad_to(capture.end))?;
+    capture.jumps = timeline.jumps;
+    let length = frames_between(start, capture.end) as u64;
+    wav.write_silence(length.saturating_sub(wav.frames()))?;
     capture.frames = wav.frames();
     wav.finish()?;
     Ok(capture)
@@ -426,19 +432,33 @@ impl Checks {
     }
 }
 
-const CAPTURE_COLUMNS: &str = "packets  silent  untimed  silence added  dropped     length";
+const CAPTURE_COLUMNS: &str = "packets  silent  untimed  silence added    jumps     length";
 
 fn print_capture(prefix: &str, capture: &Capture) {
     let seconds = |frames: u64| frames as f64 / SAMPLE_RATE as f64;
     println!(
-        "{prefix}{:>7} {:>7} {:>8} {:>12.3} s {:>5.0} ms {:>8.3} s",
+        "{prefix}{:>7} {:>7} {:>8} {:>12.3} s {:>8} {:>8.3} s",
         capture.packets,
         capture.silent_packets,
         capture.untimed_packets,
         seconds(capture.silence_added),
-        seconds(capture.frames_dropped) * 1000.0,
+        capture.jumps,
         seconds(capture.frames)
     );
+}
+
+fn output_device() -> windows::core::Result<IMMDevice> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        devices.GetDefaultAudioEndpoint(eRender, eConsole)
+    }
+}
+
+fn output_layout() -> Layout {
+    output_device()
+        .map_err(Into::into)
+        .and_then(|device| audio::device_layout(&device))
+        .unwrap_or(Layout::STEREO)
 }
 
 /// The self-test's tone: waits for "go" on stdin, plays, and prints when playback started.
@@ -450,20 +470,15 @@ fn play_tone(seconds: f64) -> Result<()> {
     }
 
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-    let client: IAudioClient = unsafe {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices
-            .GetDefaultAudioEndpoint(eRender, eConsole)?
-            .Activate(CLSCTX_ALL, None)?
-    };
-    let format = audio::wave_format();
+    let client: IAudioClient = unsafe { output_device()?.Activate(CLSCTX_ALL, None)? };
+    let format = audio::wave_format(Layout::STEREO);
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             1_000_000,
             0,
-            &format,
+            &format as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX,
             None,
         )?
     };

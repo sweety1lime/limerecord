@@ -37,13 +37,15 @@ impl FrameClock {
         })
     }
 
-    pub fn period(&self) -> Duration {
-        Duration::from_nanos(1_000_000_000 / self.fps as u64)
-    }
-
     /// When frame `index` is due.
     pub fn deadline(&self, index: u64) -> Instant {
         self.start + Duration::from_nanos(index * 1_000_000_000 / self.fps as u64)
+    }
+
+    /// The frame whose turn it is at `time`: the last one already due.
+    pub fn current(&self, time: Instant) -> u64 {
+        let elapsed = time.saturating_duration_since(self.start).as_nanos();
+        (elapsed * self.fps as u128 / 1_000_000_000) as u64
     }
 
     /// Sleeps until `deadline`; returns at once if it has passed.

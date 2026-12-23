@@ -13,25 +13,31 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DInclude};
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob, ID3DInclude};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_ARRAY_UAV1,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_ARRAY_UAV1, D3D11_TEXTURE2D_DESC,
     D3D11_UAV_DIMENSION_TEXTURE2DARRAY, D3D11_UNORDERED_ACCESS_VIEW_DESC1,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1_0, D3D11_USAGE_IMMUTABLE, ID3D11Buffer, ID3D11ClassLinkage,
-    ID3D11ComputeShader, ID3D11Device, ID3D11Device3, ID3D11DeviceContext,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC1_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, ID3D11Buffer,
+    ID3D11ClassLinkage, ID3D11ComputeShader, ID3D11Device, ID3D11Device3, ID3D11DeviceContext,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::core::{Interface, s};
+use windows::core::{Interface, PCSTR, s};
 
+use crate::pointer::{Pointer, PointerShape};
 use crate::{Error, Result};
 
 const SHADER: &str = r#"
 Texture2D<float4> source : register(t0);
+Texture2D<float4> pointer_blend : register(t1);
+Texture2D<uint4> pointer_invert : register(t2);
 RWTexture2D<unorm float> luma_plane : register(u0);
 RWTexture2D<unorm float2> chroma_plane : register(u1);
 
@@ -41,12 +47,51 @@ cbuffer Conversion : register(b0)
     float4 chroma_u;
     float4 chroma_v;
     uint2 blocks;     // output size / 2
+    int2 source_size;
+    int2 pointer_origin;
+    int2 pointer_size; // zero without a pointer
+    float2 picture_origin; // where the scaled picture starts in the output
+    float2 scale;          // source pixels per output pixel
 };
 
+// The desktop with the pointer on it.
+float3 desktop_at(int2 position)
+{
+    float3 rgb = source.Load(int3(position, 0)).rgb;
+    int2 inside = position - pointer_origin;
+    if (all(inside >= 0) && all(inside < pointer_size))
+    {
+        float4 over = pointer_blend.Load(int3(inside, 0));
+        uint3 flip = pointer_invert.Load(int3(inside, 0)).rgb;
+        rgb = lerp(rgb, over.rgb, over.a);
+        if (any(flip != 0))
+            rgb = float3(uint3(round(rgb * 255.0)) ^ flip) / 255.0;
+    }
+    return rgb;
+}
+
+#ifdef SCALED
+// The monitor no longer has the size of the video: fit its picture, with black bars around it.
 float3 rgb_at(uint2 position)
 {
-    return source.Load(int3(position, 0)).rgb;
+    float2 at = (float2(position) + 0.5 - picture_origin) * scale - 0.5;
+    if (any(at < -0.5) || any(at > float2(source_size) - 0.5))
+        return 0.0;
+    int2 last = source_size - 1;
+    int2 low = int2(floor(at));
+    float2 part = at - floor(at);
+    float3 top = lerp(desktop_at(clamp(low, 0, last)),
+                      desktop_at(clamp(low + int2(1, 0), 0, last)), part.x);
+    float3 bottom = lerp(desktop_at(clamp(low + int2(0, 1), 0, last)),
+                         desktop_at(clamp(low + int2(1, 1), 0, last)), part.x);
+    return lerp(top, bottom, part.y);
 }
+#else
+float3 rgb_at(uint2 position)
+{
+    return desktop_at(int2(position));
+}
+#endif
 
 // One thread per 2x2 block of pixels: its four luma samples and its one chroma sample.
 [numthreads(8, 8, 1)]
@@ -77,14 +122,19 @@ void convert(uint3 id : SV_DispatchThreadID)
 /// Threads per group along each axis, as in `numthreads`.
 const GROUP: u32 = 8;
 
-/// Matches the `Conversion` constant buffer, padded to a multiple of 16 bytes.
+/// Matches the `Conversion` constant buffer, a multiple of 16 bytes.
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
 struct Constants {
     luma: [f32; 4],
     chroma_u: [f32; 4],
     chroma_v: [f32; 4],
     blocks: [u32; 2],
-    _padding: [u32; 2],
+    source_size: [i32; 2],
+    pointer_origin: [i32; 2],
+    pointer_size: [i32; 2],
+    picture_origin: [f32; 2],
+    scale: [f32; 2],
 }
 
 impl Constants {
@@ -111,41 +161,59 @@ impl Constants {
                 128.0 / 255.0,
             ],
             blocks,
-            _padding: [0; 2],
+            source_size: [0; 2],
+            pointer_origin: [0; 2],
+            pointer_size: [0; 2],
+            picture_origin: [0.0; 2],
+            scale: [1.0; 2],
         }
+    }
+
+    /// Fits a source of this size into the output, keeping its proportions.
+    fn fit(&mut self, source: [u32; 2]) {
+        let output = self.blocks.map(|b| (b * 2) as f32);
+        self.source_size = source.map(|s| s as i32);
+        if self.covers(source) {
+            (self.picture_origin, self.scale) = ([0.0; 2], [1.0; 2]);
+            return;
+        }
+        let source = source.map(|s| s as f32);
+        let scale = (source[0] / output[0]).max(source[1] / output[1]);
+        self.scale = [scale; 2];
+        self.picture_origin = [0, 1].map(|i| (output[i] - source[i] / scale) / 2.0);
+    }
+
+    /// Whether the source maps onto the output pixel for pixel. An odd last row or column is cut.
+    fn covers(&self, source: [u32; 2]) -> bool {
+        source.map(|s| s / 2) == self.blocks
     }
 }
 
 pub struct Converter {
-    shader: ID3D11ComputeShader,
+    exact: ID3D11ComputeShader,
+    scaled: ID3D11ComputeShader,
     constants: ID3D11Buffer,
-    blocks: [u32; 2],
+    values: Constants,
     /// The view of the last source. Desktop Duplication hands out the same texture frame after
-    /// frame, so one view serves the whole recording.
+    /// frame, so one view serves until the monitor changes its mode.
     source: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// The last pointer shape and the views of its two bitmaps.
+    pointer: Option<(Arc<PointerShape>, [Option<ID3D11ShaderResourceView>; 2])>,
     /// Plane views of the encoder's textures, keyed by texture and array slice. Encoders reuse a
     /// small pool of textures, so this stays as small as the pool.
     targets: HashMap<(usize, u32), [Option<ID3D11UnorderedAccessView>; 2]>,
 }
 
 impl Converter {
-    /// Produces `width`×`height` NV12, both even, from the top left of each source.
+    /// Produces `width`×`height` NV12, both even. A source of another size is scaled to fit.
     pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-        let code = compile()?;
-        let blocks = [width / 2, height / 2];
-        let values = Constants::bt709_limited(blocks);
-        let mut shader = None;
+        let values = Constants::bt709_limited([width / 2, height / 2]);
         let mut constants = None;
         unsafe {
-            device.CreateComputeShader(
-                blob_bytes(&code),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut shader),
-            )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
                     ByteWidth: size_of::<Constants>() as u32,
-                    Usage: D3D11_USAGE_IMMUTABLE,
+                    Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
                 },
@@ -157,35 +225,65 @@ impl Converter {
             )?;
         }
         Ok(Self {
-            shader: shader.expect("CreateComputeShader succeeded without a shader"),
+            exact: compute_shader(device, false)?,
+            scaled: compute_shader(device, true)?,
             constants: constants.expect("CreateBuffer succeeded without a buffer"),
-            blocks,
+            values,
             source: None,
+            pointer: None,
             targets: HashMap::new(),
         })
     }
 
-    /// Converts `source`, a BGRA texture created with `D3D11_BIND_SHADER_RESOURCE`, into array
-    /// slice `slice` of the NV12 texture `target`, created with `D3D11_BIND_UNORDERED_ACCESS`.
+    /// Converts `source`, a BGRA texture created with `D3D11_BIND_SHADER_RESOURCE`, with `pointer`
+    /// drawn on it, into array slice `slice` of the NV12 texture `target`, created with
+    /// `D3D11_BIND_UNORDERED_ACCESS`.
     pub fn convert(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
+        pointer: &Pointer,
         target: &ID3D11Texture2D,
         slice: u32,
     ) -> Result<()> {
+        let mut values = self.values;
         if self
             .source
             .as_ref()
             .is_none_or(|(texture, _)| texture != source)
         {
-            let mut view = None;
-            unsafe { device.CreateShaderResourceView(source, None, Some(&mut view))? };
-            let view = view.expect("CreateShaderResourceView succeeded without a view");
-            self.source = Some((source.clone(), view));
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { source.GetDesc(&mut desc) };
+            values.fit([desc.Width, desc.Height]);
+            self.source = Some((source.clone(), shader_view(device, source)?));
         }
-        let (_, source_view) = self.source.as_ref().expect("set above");
+
+        values.pointer_size = [0; 2];
+        if let Some(shape) = pointer.shape.as_ref().filter(|_| pointer.visible) {
+            if self
+                .pointer
+                .as_ref()
+                .is_none_or(|(uploaded, _)| !Arc::ptr_eq(uploaded, shape))
+            {
+                self.pointer = Some((Arc::clone(shape), pointer_views(device, shape)?));
+            }
+            values.pointer_origin = pointer.position;
+            values.pointer_size = [shape.width as i32, shape.height as i32];
+        }
+        if values != self.values {
+            unsafe {
+                context.UpdateSubresource(
+                    &self.constants,
+                    0,
+                    None,
+                    &values as *const Constants as *const c_void,
+                    0,
+                    0,
+                )
+            };
+            self.values = values;
+        }
 
         let planes = match self.targets.entry((target.as_raw() as usize, slice)) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -204,14 +302,24 @@ impl Converter {
             }
         };
 
+        let (_, source_view) = self.source.as_ref().expect("set above");
+        let [blend, invert] = match &self.pointer {
+            Some((_, views)) => views.clone(),
+            None => [None, None],
+        };
+        let shader = if values.covers(values.source_size.map(|s| s as u32)) {
+            &self.exact
+        } else {
+            &self.scaled
+        };
         unsafe {
-            context.CSSetShader(&self.shader, None);
+            context.CSSetShader(shader, None);
             context.CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            context.CSSetShaderResources(0, Some(&[Some(source_view.clone())]));
+            context.CSSetShaderResources(0, Some(&[Some(source_view.clone()), blend, invert]));
             context.CSSetUnorderedAccessViews(0, 2, Some(planes.as_ptr()), None);
             context.Dispatch(
-                self.blocks[0].div_ceil(GROUP),
-                self.blocks[1].div_ceil(GROUP),
+                values.blocks[0].div_ceil(GROUP),
+                values.blocks[1].div_ceil(GROUP),
                 1,
             );
             // Unbind both textures: the source goes back to Desktop Duplication, the target to
@@ -224,7 +332,31 @@ impl Converter {
     }
 }
 
-fn compile() -> Result<ID3DBlob> {
+fn compute_shader(device: &ID3D11Device, scaled: bool) -> Result<ID3D11ComputeShader> {
+    let code = compile(scaled)?;
+    let mut shader = None;
+    unsafe {
+        device.CreateComputeShader(
+            blob_bytes(&code),
+            None::<&ID3D11ClassLinkage>,
+            Some(&mut shader),
+        )?
+    };
+    Ok(shader.expect("CreateComputeShader succeeded without a shader"))
+}
+
+fn compile(scaled: bool) -> Result<ID3DBlob> {
+    let end = D3D_SHADER_MACRO {
+        Name: PCSTR::null(),
+        Definition: PCSTR::null(),
+    };
+    let macros = [
+        D3D_SHADER_MACRO {
+            Name: s!("SCALED"),
+            Definition: s!("1"),
+        },
+        end,
+    ];
     let mut code = None;
     let mut errors = None;
     let compiled = unsafe {
@@ -232,7 +364,7 @@ fn compile() -> Result<ID3DBlob> {
             SHADER.as_ptr() as *const c_void,
             SHADER.len(),
             None,
-            None,
+            Some(macros[if scaled { 0 } else { 1 }..].as_ptr()),
             None::<&ID3DInclude>,
             s!("convert"),
             s!("cs_5_0"),
@@ -249,6 +381,54 @@ fn compile() -> Result<ID3DBlob> {
         return Err(Error::Shader(message));
     }
     Ok(code.expect("D3DCompile succeeded without bytecode"))
+}
+
+fn shader_view(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+) -> Result<ID3D11ShaderResourceView> {
+    let mut view = None;
+    unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view))? };
+    Ok(view.expect("CreateShaderResourceView succeeded without a view"))
+}
+
+/// Uploads a pointer shape and returns the views of its colours and of its inversion mask.
+fn pointer_views(
+    device: &ID3D11Device,
+    shape: &PointerShape,
+) -> Result<[Option<ID3D11ShaderResourceView>; 2]> {
+    let upload = |pixels: &[[u8; 4]], format| -> Result<_> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: shape.width,
+            Height: shape.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const c_void,
+            SysMemPitch: shape.width * 4,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
+        shader_view(
+            device,
+            &texture.expect("CreateTexture2D succeeded without a texture"),
+        )
+        .map(Some)
+    };
+    Ok([
+        upload(&shape.blend, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+        upload(&shape.invert, DXGI_FORMAT_R8G8B8A8_UINT)?,
+    ])
 }
 
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
@@ -289,12 +469,10 @@ fn plane_view(
 #[cfg(test)]
 mod tests {
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_CPU_ACCESS_READ,
-        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11_BIND_UNORDERED_ACCESS, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
-    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 
     use super::*;
     use crate::d3d::Gpu;
@@ -375,12 +553,14 @@ mod tests {
         }
         let source = texture(
             &gpu,
+            [WIDTH, HEIGHT],
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D11_BIND_SHADER_RESOURCE.0 as u32,
             Some(&bgra),
         );
         let target = texture(
             &gpu,
+            [WIDTH, HEIGHT],
             DXGI_FORMAT_NV12,
             D3D11_BIND_UNORDERED_ACCESS.0 as u32,
             None,
@@ -389,7 +569,14 @@ mod tests {
         let mut converter =
             Converter::new(&gpu.device, WIDTH as u32, HEIGHT as u32).expect("converter");
         converter
-            .convert(&gpu.device, &gpu.context, &source, &target, 0)
+            .convert(
+                &gpu.device,
+                &gpu.context,
+                &source,
+                &Pointer::default(),
+                &target,
+                0,
+            )
             .expect("conversion");
 
         let (luma, chroma) = read_nv12(&gpu, &target);
@@ -420,10 +607,93 @@ mod tests {
         }
     }
 
-    fn texture(gpu: &Gpu, format: DXGI_FORMAT, bind: u32, data: Option<&[u8]>) -> ID3D11Texture2D {
+    /// Luma of a grey desktop of `size` after conversion into the 8x4 output.
+    fn convert_grey(size: [usize; 2], grey: u8, pointer: &Pointer) -> Vec<u8> {
+        let gpu = Gpu::warp().expect("WARP device");
+        let source = texture(
+            &gpu,
+            size,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            Some(&[grey, grey, grey, 255].repeat(size[0] * size[1])),
+        );
+        let target = texture(
+            &gpu,
+            [WIDTH, HEIGHT],
+            DXGI_FORMAT_NV12,
+            D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            None,
+        );
+        Converter::new(&gpu.device, WIDTH as u32, HEIGHT as u32)
+            .expect("converter")
+            .convert(&gpu.device, &gpu.context, &source, pointer, &target, 0)
+            .expect("conversion");
+        read_nv12(&gpu, &target).0
+    }
+
+    fn assert_luma(got: u8, grey: f64, what: &str) {
+        let want = expected_luma([grey / 255.0; 3]);
+        assert!(
+            (got as f64 - want).abs() <= 1.0,
+            "{what}: got {got}, want {want:.1}"
+        );
+    }
+
+    /// Opaque white, half-transparent white, inverted, clear; hanging over the left edge by one.
+    #[test]
+    fn draws_the_pointer() {
+        let pointer = Pointer {
+            visible: true,
+            position: [-1, 2],
+            shape: Some(Arc::new(PointerShape {
+                width: 5,
+                height: 1,
+                blend: vec![[255; 4], [255; 4], [255, 255, 255, 128], [0; 4], [0; 4]],
+                invert: vec![[0; 4], [0; 4], [0; 4], [255, 255, 255, 0], [0; 4]],
+            })),
+        };
+        let luma = convert_grey([WIDTH, HEIGHT], 100, &pointer);
+        let row = &luma[2 * WIDTH..3 * WIDTH];
+        assert_luma(row[0], 255.0, "opaque");
+        assert_luma(row[1], 100.0 + 155.0 * 128.0 / 255.0, "half transparent");
+        assert_luma(row[2], 155.0, "inverted");
+        assert_luma(row[3], 100.0, "clear");
+        assert_luma(luma[WIDTH], 100.0, "above the pointer");
+
+        let hidden = Pointer {
+            visible: false,
+            ..pointer
+        };
+        let luma = convert_grey([WIDTH, HEIGHT], 100, &hidden);
+        assert_luma(luma[2 * WIDTH], 100.0, "hidden pointer");
+    }
+
+    #[test]
+    fn fits_another_size_between_black_bars() {
+        // 4x4 into 8x4: the same height, so two columns are left free on either side.
+        let luma = convert_grey([4, 4], 200, &Pointer::default());
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let grey = if (2..6).contains(&x) { 200.0 } else { 0.0 };
+                assert_luma(luma[y * WIDTH + x], grey, &format!("({x}, {y})"));
+            }
+        }
+        // 16x8 into 8x4 has the same proportions and fills the output.
+        let luma = convert_grey([16, 8], 200, &Pointer::default());
+        assert!(luma.iter().all(|&y| y == luma[0]));
+        assert_luma(luma[0], 200.0, "scaled down");
+    }
+
+    fn texture(
+        gpu: &Gpu,
+        size: [usize; 2],
+        format: DXGI_FORMAT,
+        bind: u32,
+        data: Option<&[u8]>,
+    ) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: WIDTH as u32,
-            Height: HEIGHT as u32,
+            Width: size[0] as u32,
+            Height: size[1] as u32,
             MipLevels: 1,
             ArraySize: 1,
             Format: format,
@@ -436,7 +706,7 @@ mod tests {
         };
         let initial = data.map(|bytes| D3D11_SUBRESOURCE_DATA {
             pSysMem: bytes.as_ptr() as *const c_void,
-            SysMemPitch: (WIDTH * 4) as u32,
+            SysMemPitch: (size[0] * 4) as u32,
             SysMemSlicePitch: 0,
         });
         let mut texture = None;

@@ -1,5 +1,8 @@
 //! Direct3D 11 devices and the monitors they can capture.
 
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMTSetProcessSchedulingPriorityClass,
+};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -13,9 +16,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
-    IDXGIOutput1,
+    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
+    IDXGIFactory1, IDXGIOutput1,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -25,12 +29,15 @@ use crate::Result;
 
 /// A monitor attached to the desktop, together with the adapter that scans it out.
 /// Desktop Duplication works only through a device created on that adapter.
+#[derive(Clone)]
 pub struct Display {
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput1,
     /// Windows device name such as `\\.\DISPLAY1`.
     pub name: String,
     pub adapter_name: String,
+    /// PCI vendor of the adapter: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel.
+    pub vendor: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -55,7 +62,8 @@ fn enumerate_displays() -> Result<Vec<Display>> {
             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(e) => return Err(e.into()),
         };
-        let adapter_name = wide_to_string(&unsafe { adapter.GetDesc1()? }.Description);
+        let adapter_desc = unsafe { adapter.GetDesc1()? };
+        let adapter_name = wide_to_string(&adapter_desc.Description);
         for output_index in 0.. {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => output,
@@ -72,6 +80,7 @@ fn enumerate_displays() -> Result<Vec<Display>> {
                 output: output.cast()?,
                 name: wide_to_string(&desc.DeviceName),
                 adapter_name: adapter_name.clone(),
+                vendor: adapter_desc.VendorId,
                 width: area.right.abs_diff(area.left),
                 height: area.bottom.abs_diff(area.top),
             });
@@ -132,6 +141,24 @@ impl Gpu {
             device,
             context: context.expect("D3D11CreateDevice succeeded without a context"),
         })
+    }
+
+    /// Asks Windows to run this process's GPU work ahead of the game's, so that a game that fills
+    /// the GPU does not hold up the capture. The work is small: a shader pass of a millisecond or
+    /// less per frame. Returns whether the scheduler agreed for the whole process, which usually
+    /// takes administrator rights.
+    pub fn raise_priority(&self) -> bool {
+        unsafe {
+            if let Ok(device) = self.device.cast::<IDXGIDevice>() {
+                let _ = device.SetGPUThreadPriority(7);
+            }
+            // The class above, REALTIME, is known to hang NVENC.
+            D3DKMTSetProcessSchedulingPriorityClass(
+                GetCurrentProcess(),
+                D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+            )
+            .is_ok()
+        }
     }
 
     /// A single-sample 2D texture in video memory.

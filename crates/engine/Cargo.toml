@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "limerecord-engine"
 description = "Screen and audio capture, hardware encoding and muxing for LimeRecord"
 version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 limerecord-ffmpeg-sys = { path = "../ffmpeg-sys" }
 thiserror = "2.0.23"
 windows = { version = "0.101.0", features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",

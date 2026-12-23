@@ -1,11 +1,12 @@
 //! Writing encoded streams into MKV or MP4 through libavformat.
 
+use std::ffi::CStr;
 use std::path::Path;
 use std::ptr;
 
 use limerecord_ffmpeg_sys as ff;
 
-use crate::encode::{VideoEncoder, c_string};
+use crate::encode::{Packet, VideoEncoder, c_string};
 use crate::error::check;
 use crate::{Error, Result};
 
@@ -15,6 +16,9 @@ pub struct Muxer {
     source_time_bases: Vec<ff::AVRational>,
     file_open: bool,
 }
+
+// SAFETY: FFmpeg ties a format context to no particular thread; it only must not be shared.
+unsafe impl Send for Muxer {}
 
 impl Muxer {
     /// Prepares a file whose container follows from the extension (`.mkv`, `.mp4`).
@@ -57,6 +61,15 @@ impl Muxer {
                 ff::avcodec_parameters_from_context((*stream).codecpar, encoder.codec_context()),
             )?;
             (*stream).time_base = encoder.time_base();
+            // Matroska rounds timestamps to milliseconds, so without this players and editors
+            // guess 62.5 fps for 60.
+            (*stream).avg_frame_rate = (*encoder.codec_context()).framerate;
+            // FFmpeg marks HEVC in MP4 as `hev1` by default, which Apple's players refuse.
+            let format = CStr::from_ptr((*(*self.context).oformat).name);
+            if format == c"mp4" && (*(*stream).codecpar).codec_id == ff::AVCodecID::AV_CODEC_ID_HEVC
+            {
+                (*(*stream).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1");
+            }
         }
         self.source_time_bases.push(encoder.time_base());
         Ok(self.source_time_bases.len() - 1)
@@ -84,7 +97,8 @@ impl Muxer {
         Ok(())
     }
 
-    pub fn write(&mut self, stream: usize, packet: &mut ff::AVPacket) -> Result<()> {
+    pub fn write(&mut self, stream: usize, packet: &mut Packet) -> Result<()> {
+        let packet = packet.raw();
         unsafe {
             // The header may have changed the stream's time base (Matroska counts milliseconds).
             let target = (**(*self.context).streams.add(stream)).time_base;

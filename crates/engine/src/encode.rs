@@ -1,5 +1,5 @@
-//! Hardware video encoding through FFmpeg. The encoder owns a pool of NV12 textures on the capture
-//! GPU; the converter writes each frame into one of them and the encoder reads it in place.
+//! Hardware video encoding through FFmpeg. Frames live in a pool of NV12 textures on the capture GPU:
+//! the converter writes each one into a texture and the encoder reads it in place.
 
 use std::ffi::{CString, c_void};
 use std::ptr;
@@ -16,8 +16,6 @@ use crate::{Error, Result};
 pub struct EncoderConfig<'a> {
     /// FFmpeg encoder name: `hevc_amf`, `h264_nvenc`, `av1_qsv`...
     pub encoder: &'a str,
-    pub width: u32,
-    pub height: u32,
     pub fps: u32,
     /// Frames between keyframes. A saved clip can only start on a keyframe.
     pub keyframe_interval: u32,
@@ -27,17 +25,89 @@ pub struct EncoderConfig<'a> {
     pub global_header: bool,
 }
 
-pub struct VideoEncoder {
-    context: *mut ff::AVCodecContext,
-    frames: *mut ff::AVBufferRef,
-    packet: *mut ff::AVPacket,
+/// An encoder with its settings, both as FFmpeg names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderChoice {
+    pub name: String,
+    pub options: Vec<(String, String)>,
 }
 
-/// A texture from the encoder's pool. The encoder only takes a reference to what it is sent, so
-/// one frame can be sent again for as long as the picture stays the same.
+impl EncoderChoice {
+    /// `name` with the settings LimeRecord has for it, if any.
+    pub fn named(name: &str) -> Self {
+        let options: &[(&str, &str)] = match name {
+            // A recording should keep its quality however busy the picture gets, so all of these
+            // hold quality rather than bitrate. Without options NVENC would stay near 2 Mbit/s.
+            "hevc_nvenc" | "h264_nvenc" => NVENC,
+            // AV1 counts quantizers up to 255, so it gets a quality target on the usual scale.
+            "av1_nvenc" => &[
+                ("preset", "p5"),
+                ("tune", "hq"),
+                ("rc", "vbr"),
+                ("cq", "24"),
+                ("b", "0"),
+            ],
+            "hevc_amf" | "h264_amf" => &[("rc", "cqp"), ("qp_i", "20"), ("qp_p", "22")],
+            _ => &[],
+        };
+        Self {
+            name: name.into(),
+            options: options
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+}
+
+const NVENC: &[(&str, &str)] = &[
+    ("preset", "p5"),
+    ("tune", "hq"),
+    ("rc", "constqp"),
+    ("qp", "21"),
+];
+
+/// Encoders to try on a GPU from this PCI vendor, best first. H.264 covers cards that are too old
+/// for HEVC.
+pub fn default_encoders(vendor: u32) -> Vec<EncoderChoice> {
+    let names: &[&str] = match vendor {
+        0x10DE => &["hevc_nvenc", "h264_nvenc"],
+        0x1002 => &["hevc_amf", "h264_amf"],
+        _ => &[],
+    };
+    names
+        .iter()
+        .map(|name| EncoderChoice::named(name))
+        .collect()
+}
+
+pub struct VideoEncoder {
+    context: *mut ff::AVCodecContext,
+}
+
+/// NV12 textures on the capture GPU that the converter draws into and the encoder reads in place.
+pub struct FramePool {
+    frames: *mut ff::AVBufferRef,
+    width: u32,
+    height: u32,
+}
+
+/// A texture from the pool. It returns there when the last reference to it is gone.
 pub struct EncoderFrame {
     frame: *mut ff::AVFrame,
 }
+
+/// A piece of compressed video.
+pub struct Packet {
+    packet: *mut ff::AVPacket,
+}
+
+// SAFETY: FFmpeg ties none of these to a thread, its buffer pools and reference counts are
+// thread-safe, and the Direct3D device behind them is multithread-protected.
+unsafe impl Send for VideoEncoder {}
+unsafe impl Send for FramePool {}
+unsafe impl Send for EncoderFrame {}
+unsafe impl Send for Packet {}
 
 /// FFmpeg log verbosity. AMF and NVENC report setup problems only through this log.
 pub fn set_ffmpeg_log_level(verbose: bool) {
@@ -50,7 +120,7 @@ pub fn set_ffmpeg_log_level(verbose: bool) {
 }
 
 impl VideoEncoder {
-    pub fn new(device: &ID3D11Device, config: &EncoderConfig) -> Result<Self> {
+    pub fn new(pool: &FramePool, config: &EncoderConfig) -> Result<Self> {
         let name = c_string(config.encoder)?;
         let codec = unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) };
         if codec.is_null() {
@@ -62,10 +132,7 @@ impl VideoEncoder {
 
         let mut encoder = Self {
             context: ptr::null_mut(),
-            frames: ptr::null_mut(),
-            packet: unsafe { ff::av_packet_alloc() },
         };
-        encoder.frames = frames_on(device, config.width, config.height)?;
 
         unsafe {
             let context = ff::avcodec_alloc_context3(codec);
@@ -73,8 +140,8 @@ impl VideoEncoder {
                 return Err(Error::Unsupported("cannot allocate a codec context".into()));
             }
             encoder.context = context;
-            (*context).width = config.width as i32;
-            (*context).height = config.height as i32;
+            (*context).width = pool.width as i32;
+            (*context).height = pool.height as i32;
             (*context).time_base = ff::AVRational {
                 num: 1,
                 den: config.fps as i32,
@@ -95,7 +162,7 @@ impl VideoEncoder {
             if config.global_header {
                 (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             }
-            (*context).hw_frames_ctx = ff::av_buffer_ref(encoder.frames);
+            (*context).hw_frames_ctx = ff::av_buffer_ref(pool.frames);
 
             for (key, value) in config.options {
                 let (key_c, value_c) = (c_string(key)?, c_string(value)?);
@@ -120,21 +187,11 @@ impl VideoEncoder {
         Ok(encoder)
     }
 
-    /// A free texture from the pool for the next frame.
-    pub fn next_frame(&mut self) -> Result<EncoderFrame> {
-        let frame = EncoderFrame {
-            frame: unsafe { ff::av_frame_alloc() },
-        };
-        check("av_hwframe_get_buffer", unsafe {
-            ff::av_hwframe_get_buffer(self.frames, frame.frame, 0)
-        })?;
-        Ok(frame)
-    }
-
     /// Queues a frame shown at `pts`, counted in frames from the start.
     pub fn send(&mut self, frame: &mut EncoderFrame, pts: i64) -> Result<()> {
         unsafe {
             (*frame.frame).pts = pts;
+            (*frame.frame).duration = 1;
             check(
                 "avcodec_send_frame",
                 ff::avcodec_send_frame(self.context, frame.frame),
@@ -143,27 +200,26 @@ impl VideoEncoder {
         Ok(())
     }
 
-    /// Hands every packet the encoder has ready to `sink`. Packet timestamps are in
+    /// The next packet the encoder has ready, if any, with timestamps in
     /// [`time_base`](Self::time_base).
-    pub fn receive(&mut self, mut sink: impl FnMut(&mut ff::AVPacket) -> Result<()>) -> Result<()> {
-        loop {
-            let received = unsafe { ff::avcodec_receive_packet(self.context, self.packet) };
-            if received == ff::AVERROR(ff::EAGAIN) || received == ff::AVERROR_EOF {
-                return Ok(());
-            }
-            check("avcodec_receive_packet", received)?;
-            let delivered = sink(unsafe { &mut *self.packet });
-            unsafe { ff::av_packet_unref(self.packet) };
-            delivered?;
+    pub fn receive(&mut self) -> Result<Option<Packet>> {
+        let packet = Packet {
+            packet: unsafe { ff::av_packet_alloc() },
+        };
+        let received = unsafe { ff::avcodec_receive_packet(self.context, packet.packet) };
+        if received == ff::AVERROR(ff::EAGAIN) || received == ff::AVERROR_EOF {
+            return Ok(None);
         }
+        check("avcodec_receive_packet", received)?;
+        Ok(Some(packet))
     }
 
-    /// Drains the frames still inside the encoder.
-    pub fn finish(&mut self, sink: impl FnMut(&mut ff::AVPacket) -> Result<()>) -> Result<()> {
+    /// Tells the encoder that no frames follow; [`receive`](Self::receive) then gives the rest.
+    pub fn end(&mut self) -> Result<()> {
         check("avcodec_send_frame", unsafe {
             ff::avcodec_send_frame(self.context, ptr::null())
         })?;
-        self.receive(sink)
+        Ok(())
     }
 
     pub fn time_base(&self) -> ff::AVRational {
@@ -177,15 +233,64 @@ impl VideoEncoder {
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
-        unsafe {
-            ff::avcodec_free_context(&mut self.context);
-            ff::av_buffer_unref(&mut self.frames);
-            ff::av_packet_free(&mut self.packet);
-        }
+        unsafe { ff::avcodec_free_context(&mut self.context) };
+    }
+}
+
+impl FramePool {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        Ok(Self {
+            frames: frames_on(device, width, height)?,
+            width,
+            height,
+        })
+    }
+
+    /// A free texture.
+    pub fn frame(&self) -> Result<EncoderFrame> {
+        let frame = EncoderFrame {
+            frame: unsafe { ff::av_frame_alloc() },
+        };
+        check("av_hwframe_get_buffer", unsafe {
+            ff::av_hwframe_get_buffer(self.frames, frame.frame, 0)
+        })?;
+        Ok(frame)
+    }
+}
+
+impl Drop for FramePool {
+    fn drop(&mut self) {
+        unsafe { ff::av_buffer_unref(&mut self.frames) };
+    }
+}
+
+impl Packet {
+    pub fn size(&self) -> usize {
+        unsafe { (*self.packet).size as usize }
+    }
+
+    pub(crate) fn raw(&mut self) -> &mut ff::AVPacket {
+        // SAFETY: the packet is allocated for as long as this value lives.
+        unsafe { &mut *self.packet }
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        unsafe { ff::av_packet_free(&mut self.packet) };
     }
 }
 
 impl EncoderFrame {
+    /// Another reference to the same texture, to show its picture once more.
+    pub fn share(&self) -> Result<Self> {
+        let frame = unsafe { ff::av_frame_clone(self.frame) };
+        if frame.is_null() {
+            return Err(Error::Unsupported("cannot allocate a frame".into()));
+        }
+        Ok(Self { frame })
+    }
+
     /// The texture to draw into and its slice in the texture array.
     pub fn texture(&self) -> (&ID3D11Texture2D, u32) {
         // SAFETY: for AV_PIX_FMT_D3D11, data[0] is the ID3D11Texture2D and data[1] the array

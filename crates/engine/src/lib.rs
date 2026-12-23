@@ -12,6 +12,9 @@ pub mod encode;
 mod error;
 pub mod mux;
 pub mod pacing;
+pub mod pointer;
+mod priority;
+pub mod recorder;
 pub mod usage;
 
 pub use error::{Error, Result};

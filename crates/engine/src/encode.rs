@@ -1,0 +1,252 @@
+//! Hardware video encoding through FFmpeg. The encoder owns a pool of NV12 textures on the capture
+//! GPU; the converter writes each frame into one of them and the encoder reads it in place.
+
+use std::ffi::{CString, c_void};
+use std::ptr;
+
+use limerecord_ffmpeg_sys as ff;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_UNORDERED_ACCESS, ID3D11Device, ID3D11Texture2D,
+};
+use windows::core::Interface;
+
+use crate::error::check;
+use crate::{Error, Result};
+
+pub struct EncoderConfig<'a> {
+    /// FFmpeg encoder name: `hevc_amf`, `h264_nvenc`, `av1_qsv`...
+    pub encoder: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Frames between keyframes. A saved clip can only start on a keyframe.
+    pub keyframe_interval: u32,
+    /// Options for the encoder as FFmpeg names them (`rc` = `cqp`, `qp_i` = `22`...).
+    pub options: &'a [(String, String)],
+    /// Put codec headers in extradata rather than in the stream, as MP4 and Matroska require.
+    pub global_header: bool,
+}
+
+pub struct VideoEncoder {
+    context: *mut ff::AVCodecContext,
+    frames: *mut ff::AVBufferRef,
+    packet: *mut ff::AVPacket,
+}
+
+/// A texture from the encoder's pool. The encoder only takes a reference to what it is sent, so
+/// one frame can be sent again for as long as the picture stays the same.
+pub struct EncoderFrame {
+    frame: *mut ff::AVFrame,
+}
+
+/// FFmpeg log verbosity. AMF and NVENC report setup problems only through this log.
+pub fn set_ffmpeg_log_level(verbose: bool) {
+    let level = if verbose {
+        ff::AV_LOG_DEBUG
+    } else {
+        ff::AV_LOG_WARNING
+    };
+    unsafe { ff::av_log_set_level(level as i32) };
+}
+
+impl VideoEncoder {
+    pub fn new(device: &ID3D11Device, config: &EncoderConfig) -> Result<Self> {
+        let name = c_string(config.encoder)?;
+        let codec = unsafe { ff::avcodec_find_encoder_by_name(name.as_ptr()) };
+        if codec.is_null() {
+            return Err(Error::Unsupported(format!(
+                "this FFmpeg build has no encoder named {}",
+                config.encoder
+            )));
+        }
+
+        let mut encoder = Self {
+            context: ptr::null_mut(),
+            frames: ptr::null_mut(),
+            packet: unsafe { ff::av_packet_alloc() },
+        };
+        encoder.frames = frames_on(device, config.width, config.height)?;
+
+        unsafe {
+            let context = ff::avcodec_alloc_context3(codec);
+            if context.is_null() {
+                return Err(Error::Unsupported("cannot allocate a codec context".into()));
+            }
+            encoder.context = context;
+            (*context).width = config.width as i32;
+            (*context).height = config.height as i32;
+            (*context).time_base = ff::AVRational {
+                num: 1,
+                den: config.fps as i32,
+            };
+            (*context).framerate = ff::AVRational {
+                num: config.fps as i32,
+                den: 1,
+            };
+            (*context).pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_D3D11;
+            (*context).sw_pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            (*context).gop_size = config.keyframe_interval as i32;
+            // What the converter produces; written into the stream so players decode the colours right.
+            (*context).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*context).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*context).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            (*context).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            (*context).chroma_sample_location = ff::AVChromaLocation::AVCHROMA_LOC_LEFT;
+            if config.global_header {
+                (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+            }
+            (*context).hw_frames_ctx = ff::av_buffer_ref(encoder.frames);
+
+            for (key, value) in config.options {
+                let (key_c, value_c) = (c_string(key)?, c_string(value)?);
+                let set = ff::av_opt_set(
+                    context as *mut c_void,
+                    key_c.as_ptr(),
+                    value_c.as_ptr(),
+                    ff::AV_OPT_SEARCH_CHILDREN as i32,
+                );
+                if set < 0 {
+                    return Err(Error::Unsupported(format!(
+                        "{} rejected the option {key}={value}",
+                        config.encoder
+                    )));
+                }
+            }
+            check(
+                "avcodec_open2",
+                ff::avcodec_open2(context, codec, ptr::null_mut()),
+            )?;
+        }
+        Ok(encoder)
+    }
+
+    /// A free texture from the pool for the next frame.
+    pub fn next_frame(&mut self) -> Result<EncoderFrame> {
+        let frame = EncoderFrame {
+            frame: unsafe { ff::av_frame_alloc() },
+        };
+        check("av_hwframe_get_buffer", unsafe {
+            ff::av_hwframe_get_buffer(self.frames, frame.frame, 0)
+        })?;
+        Ok(frame)
+    }
+
+    /// Queues a frame shown at `pts`, counted in frames from the start.
+    pub fn send(&mut self, frame: &mut EncoderFrame, pts: i64) -> Result<()> {
+        unsafe {
+            (*frame.frame).pts = pts;
+            check(
+                "avcodec_send_frame",
+                ff::avcodec_send_frame(self.context, frame.frame),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Hands every packet the encoder has ready to `sink`. Packet timestamps are in
+    /// [`time_base`](Self::time_base).
+    pub fn receive(&mut self, mut sink: impl FnMut(&mut ff::AVPacket) -> Result<()>) -> Result<()> {
+        loop {
+            let received = unsafe { ff::avcodec_receive_packet(self.context, self.packet) };
+            if received == ff::AVERROR(ff::EAGAIN) || received == ff::AVERROR_EOF {
+                return Ok(());
+            }
+            check("avcodec_receive_packet", received)?;
+            let delivered = sink(unsafe { &mut *self.packet });
+            unsafe { ff::av_packet_unref(self.packet) };
+            delivered?;
+        }
+    }
+
+    /// Drains the frames still inside the encoder.
+    pub fn finish(&mut self, sink: impl FnMut(&mut ff::AVPacket) -> Result<()>) -> Result<()> {
+        check("avcodec_send_frame", unsafe {
+            ff::avcodec_send_frame(self.context, ptr::null())
+        })?;
+        self.receive(sink)
+    }
+
+    pub fn time_base(&self) -> ff::AVRational {
+        unsafe { (*self.context).time_base }
+    }
+
+    pub(crate) fn codec_context(&self) -> *const ff::AVCodecContext {
+        self.context
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            ff::avcodec_free_context(&mut self.context);
+            ff::av_buffer_unref(&mut self.frames);
+            ff::av_packet_free(&mut self.packet);
+        }
+    }
+}
+
+impl EncoderFrame {
+    /// The texture to draw into and its slice in the texture array.
+    pub fn texture(&self) -> (&ID3D11Texture2D, u32) {
+        // SAFETY: for AV_PIX_FMT_D3D11, data[0] is the ID3D11Texture2D and data[1] the array
+        // index; the frame holds a reference to the texture for as long as it lives.
+        unsafe {
+            let data = &(*self.frame).data;
+            let texture = ID3D11Texture2D::from_raw_borrowed(
+                &*(&data[0] as *const *mut u8 as *const *mut c_void),
+            )
+            .expect("a D3D11 frame always carries a texture");
+            (texture, data[1] as usize as u32)
+        }
+    }
+}
+
+impl Drop for EncoderFrame {
+    fn drop(&mut self) {
+        unsafe { ff::av_frame_free(&mut self.frame) };
+    }
+}
+
+/// An FFmpeg frames context of NV12 textures on `device` that the converter can write to.
+fn frames_on(device: &ID3D11Device, width: u32, height: u32) -> Result<*mut ff::AVBufferRef> {
+    unsafe {
+        let mut device_ref =
+            ff::av_hwdevice_ctx_alloc(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA);
+        if device_ref.is_null() {
+            return Err(Error::Unsupported(
+                "FFmpeg was built without D3D11 support".into(),
+            ));
+        }
+        let device_context = (*device_ref).data as *mut ff::AVHWDeviceContext;
+        let d3d11 = (*device_context).hwctx as *mut ff::AVD3D11VADeviceContext;
+        // FFmpeg releases this reference when the device context is freed.
+        (*d3d11).device = device.clone().into_raw();
+        if let Err(e) = check("av_hwdevice_ctx_init", ff::av_hwdevice_ctx_init(device_ref)) {
+            ff::av_buffer_unref(&mut device_ref);
+            return Err(e);
+        }
+
+        let mut frames = ff::av_hwframe_ctx_alloc(device_ref);
+        // The frames context keeps its own reference to the device.
+        ff::av_buffer_unref(&mut device_ref);
+        let frames_context = (*frames).data as *mut ff::AVHWFramesContext;
+        (*frames_context).format = ff::AVPixelFormat::AV_PIX_FMT_D3D11;
+        (*frames_context).sw_format = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+        (*frames_context).width = width as i32;
+        (*frames_context).height = height as i32;
+        // Zero lets FFmpeg allocate textures as they are needed: how many frames an encoder keeps
+        // in flight differs between vendors, and a fixed pool that runs dry stops the recording.
+        (*frames_context).initial_pool_size = 0;
+        let d3d11_frames = (*frames_context).hwctx as *mut ff::AVD3D11VAFramesContext;
+        (*d3d11_frames).BindFlags = D3D11_BIND_UNORDERED_ACCESS.0 as u32;
+        if let Err(e) = check("av_hwframe_ctx_init", ff::av_hwframe_ctx_init(frames)) {
+            ff::av_buffer_unref(&mut frames);
+            return Err(e);
+        }
+        Ok(frames)
+    }
+}
+
+pub(crate) fn c_string(value: &str) -> Result<CString> {
+    CString::new(value).map_err(|_| Error::Unsupported(format!("{value:?} contains a NUL byte")))
+}

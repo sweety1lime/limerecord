@@ -1,0 +1,10 @@
+[package]
+name = "ffmpeg-bindgen"
+description = "Regenerates crates/ffmpeg-sys/src/bindings.rs from the FFmpeg headers in FFMPEG_DIR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bindgen = "0.73.2"

@@ -1,0 +1,63 @@
+//! Frame deadlines for a constant frame rate. Editors handle variable frame rate badly, so frames
+//! are taken on a fixed grid and the timestamps come from the grid, not from the capture.
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
+};
+use windows::core::{Owned, PCWSTR};
+
+use crate::Result;
+
+pub struct FrameClock {
+    /// Sleep() and plain timers round up to the 15.6 ms system tick, which is a whole frame at
+    /// 60 fps; the high-resolution timer wakes within a fraction of a millisecond.
+    timer: Owned<HANDLE>,
+    start: Instant,
+    fps: u32,
+}
+
+impl FrameClock {
+    pub fn new(fps: u32) -> Result<Self> {
+        let timer = unsafe {
+            Owned::new(CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )?)
+        };
+        Ok(Self {
+            timer,
+            start: Instant::now(),
+            fps,
+        })
+    }
+
+    pub fn period(&self) -> Duration {
+        Duration::from_nanos(1_000_000_000 / self.fps as u64)
+    }
+
+    /// When frame `index` is due.
+    pub fn deadline(&self, index: u64) -> Instant {
+        self.start + Duration::from_nanos(index * 1_000_000_000 / self.fps as u64)
+    }
+
+    /// Sleeps until `deadline`; returns at once if it has passed.
+    pub fn wait_until(&self, deadline: Instant) -> Result<()> {
+        let now = Instant::now();
+        if deadline <= now {
+            return Ok(());
+        }
+        // Negative means relative, in 100 ns units.
+        let due = -(((deadline - now).as_nanos() / 100) as i64);
+        unsafe {
+            SetWaitableTimer(*self.timer, &due, 0, None, None, false)?;
+            WaitForSingleObject(*self.timer, INFINITE);
+        }
+        Ok(())
+    }
+}

@@ -13,6 +13,11 @@ use crate::hotkey::Hotkey;
 /// The file as it is first written, with explanations. It holds the default settings.
 const TEMPLATE: &str = include_str!("settings.toml");
 
+/// The template with the line ends of Windows.
+fn first_file() -> String {
+    TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -193,8 +198,7 @@ impl Settings {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Notepad before Windows 10 1809 needs the carriage returns.
-                fs::write(path, TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n"))
-                    .map_err(|e| e.to_string())?;
+                fs::write(path, first_file()).map_err(|e| e.to_string())?;
                 Ok(Self::default())
             }
             Err(e) => Err(e.to_string()),
@@ -208,7 +212,7 @@ impl Settings {
         self.check()?;
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => TEMPLATE.replace('\n', "\r\n"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => first_file(),
             Err(e) => return Err(e.to_string()),
         };
         fs::write(path, self.merge(&text)?).map_err(|e| e.to_string())
@@ -237,7 +241,13 @@ impl Settings {
                 }
             }
         }
-        Ok(document.to_string())
+        let merged = document.to_string().replace("\r\n", "\n");
+        // The parser gives up the line ends of Windows; Notepad and the user expect them back.
+        Ok(if text.contains("\r\n") {
+            merged.replace('\n', "\r\n")
+        } else {
+            merged
+        })
     }
 }
 
@@ -267,6 +277,8 @@ mod tests {
     fn saving_changes_only_what_differs() {
         let mut settings = Settings::default();
         assert_eq!(settings.merge(TEMPLATE).unwrap(), TEMPLATE);
+        let windows = TEMPLATE.replace('\n', "\r\n");
+        assert_eq!(settings.merge(&windows).unwrap(), windows);
         settings.replay.enabled = false;
         let off = settings.merge(TEMPLATE).unwrap();
         assert_eq!(off.replace("enabled = false", "enabled = true"), TEMPLATE);

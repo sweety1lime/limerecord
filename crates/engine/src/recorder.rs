@@ -24,7 +24,7 @@ use crate::encode::{
     EncoderChoice, EncoderConfig, EncoderFrame, FramePool, VideoEncoder, default_encoders,
 };
 use crate::mux::Stream;
-use crate::output::{self, Ending, Message, Output, SavedFile, Saving};
+use crate::output::{self, Ending, Message, Output, SavedFile, Saving, Trouble};
 use crate::pacing::FrameClock;
 use crate::priority::RealtimeThread;
 use crate::replay::ReplayConfig;
@@ -54,6 +54,7 @@ pub struct Recorder {
     stop: Arc<AtomicBool>,
     threads: Option<Threads>,
     messages: Option<SyncSender<Message>>,
+    trouble: Arc<Trouble>,
     /// When capturing began.
     pub started: Instant,
     pub encoder: EncoderChoice,
@@ -127,6 +128,7 @@ impl Recorder {
             }
         }
         let output = Output::new(streams, config.replay)?;
+        let trouble = output.trouble();
 
         // A quarter of a second of frames: enough to ride out a busy encoder, little enough video
         // memory to keep.
@@ -173,6 +175,7 @@ impl Recorder {
                 output: spawn("output", move || output.run(packets_out))?,
             }),
             messages: Some(packets_in),
+            trouble,
             started: start,
             encoder,
             width,
@@ -186,6 +189,18 @@ impl Recorder {
         self.threads
             .as_ref()
             .is_some_and(|t| !t.capture.is_finished())
+    }
+
+    /// Whether the current recording has broken off, for example because the disk is full. The
+    /// result of [`Recorder::stop_recording`] says why.
+    pub fn is_recording_broken(&self) -> bool {
+        self.trouble.recording.load(Ordering::Relaxed)
+    }
+
+    /// Whether the replay is shorter than asked for, because it cannot be kept on disk.
+    /// [`Session::replay_error`] says why.
+    pub fn is_replay_cut(&self) -> bool {
+        self.trouble.replay.load(Ordering::Relaxed)
     }
 
     /// Starts writing everything to a file, beginning with the last keyframe: up to two seconds

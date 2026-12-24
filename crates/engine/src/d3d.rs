@@ -40,6 +40,8 @@ pub struct Display {
     pub vendor: u32,
     pub width: u32,
     pub height: u32,
+    /// Whether this is the main monitor, the one with the origin of the desktop.
+    pub primary: bool,
 }
 
 /// Monitors attached to the desktop, in adapter order, measured in physical pixels.
@@ -83,6 +85,7 @@ fn enumerate_displays() -> Result<Vec<Display>> {
                 vendor: adapter_desc.VendorId,
                 width: area.right.abs_diff(area.left),
                 height: area.bottom.abs_diff(area.top),
+                primary: (area.left, area.top) == (0, 0),
             });
         }
     }

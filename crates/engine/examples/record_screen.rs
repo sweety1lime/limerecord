@@ -100,7 +100,7 @@ impl Options {
             bail!("--opt needs --encoder: every encoder has options of its own");
         }
         options.audio = sound.then(|| AudioConfig {
-            game,
+            game: game.into(),
             microphone,
             ..Default::default()
         });

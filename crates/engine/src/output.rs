@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -70,6 +71,15 @@ impl Saving {
 
 pub(crate) fn gone() -> Error {
     Error::Unsupported("the recorder has stopped".into())
+}
+
+/// What has gone wrong with the files while the session itself goes on.
+#[derive(Default)]
+pub(crate) struct Trouble {
+    /// The current recording has broken off.
+    pub recording: AtomicBool,
+    /// The replay cannot be kept on disk.
+    pub replay: AtomicBool,
 }
 
 /// What is left to tell when the session ends.
@@ -231,6 +241,7 @@ pub(crate) struct Output {
     recordings: Vec<Recording>,
     replays: Vec<Replay>,
     saving: Vec<JoinHandle<()>>,
+    trouble: Arc<Trouble>,
 }
 
 impl Output {
@@ -243,7 +254,12 @@ impl Output {
             recordings: Vec::new(),
             replays: Vec::new(),
             saving: Vec::new(),
+            trouble: Arc::default(),
         })
+    }
+
+    pub fn trouble(&self) -> Arc<Trouble> {
+        Arc::clone(&self.trouble)
     }
 
     /// Runs until everyone who sends messages hangs up, then completes all files.
@@ -262,6 +278,11 @@ impl Output {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.complete(false);
+            let broken = |r: &Recording| r.end.is_none() && r.error.is_some();
+            let recording = self.recordings.iter().any(broken);
+            self.trouble.recording.store(recording, Ordering::Relaxed);
+            let replay = self.buffer.error.is_some();
+            self.trouble.replay.store(replay, Ordering::Relaxed);
         }
         self.complete(true);
         for thread in self.saving {
@@ -430,6 +451,7 @@ mod tests {
         audio: AudioEncoder,
         messages: SyncSender<Message>,
         output: JoinHandle<Ending>,
+        trouble: Arc<Trouble>,
         shown: i64,
         heard: i64,
     }
@@ -459,6 +481,7 @@ mod tests {
                 Stream::audio(&audio, "Mix", true).unwrap(),
             ];
             let output = Output::new(streams, replay).unwrap();
+            let trouble = output.trouble();
             let (messages, receiver) = sync_channel(100);
             let frame = unsafe {
                 let frame = ff::av_frame_alloc();
@@ -474,6 +497,7 @@ mod tests {
                 audio,
                 messages,
                 output: thread::spawn(move || output.run(receiver)),
+                trouble,
                 shown: 0,
                 heard: 0,
             }
@@ -665,6 +689,7 @@ mod tests {
         session.play(22);
         saving.wait().unwrap();
         assert_clip(&path, 0, 200);
+        assert!(session.trouble.replay.load(Ordering::Relaxed));
         assert!(session.finish().replay_error.is_some());
     }
 
@@ -708,6 +733,42 @@ mod tests {
         session.play(4);
         saving.wait().unwrap();
         assert_clip(&path, 0, 30);
+    }
+
+    #[test]
+    fn a_recording_that_breaks_off_is_noticed_at_once() {
+        let folder = Folder::new("broken");
+        let path = folder.0.join("a.mp4");
+        let mut session = Session::new(None);
+        // Commands are carried out in order, so this waits for everything before it.
+        let broken = |session: &Session| {
+            let _ = session.start_recording(&folder.0.join("other.mp4"));
+            session.trouble.recording.load(Ordering::Relaxed)
+        };
+        session.play(5);
+        session.start_recording(&path).unwrap();
+        session.play(8);
+        assert!(!broken(&session));
+        // The file refuses a picture from the past.
+        let mut packet = loop {
+            unsafe { (*session.frame).pts = session.shown };
+            session.video.send(session.frame).unwrap();
+            session.shown += 1;
+            if let Some(packet) = session.video.receive().unwrap() {
+                break packet;
+            }
+        };
+        packet.raw().dts -= 20;
+        session.messages.send(Message::Packet(0, packet)).unwrap();
+        // The flag follows the command after the one that broke it.
+        let _ = broken(&session);
+        assert!(broken(&session));
+        let saving = session.stop_recording();
+        session.play(12);
+        assert!(saving.wait().is_err());
+        // What came before the failure is in the file all the same.
+        assert!(inspect(&path).2 >= 30);
+        assert!(!session.trouble.recording.load(Ordering::Relaxed));
     }
 
     #[test]

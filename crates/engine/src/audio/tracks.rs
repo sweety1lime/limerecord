@@ -6,9 +6,9 @@
 //! its own, is interrupted only by that program's own streams.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,34 @@ const SCAN: Duration = Duration::from_secs(1);
 /// Pause before trying a source again that could not be opened.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// Executable name of the game, such as `GTA5.exe`. It can change while a session runs; the sound
+/// follows within a second.
+#[derive(Debug, Clone, Default)]
+pub struct CurrentGame(Arc<Mutex<Option<String>>>);
+
+impl CurrentGame {
+    pub fn set(&self, name: Option<String>) {
+        *self.0.lock().expect("nothing panics while holding it") = name;
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .expect("nothing panics while holding it")
+            .clone()
+    }
+}
+
+impl From<Option<String>> for CurrentGame {
+    fn from(name: Option<String>) -> Self {
+        Self(Arc::new(Mutex::new(name)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
-    /// Executable name of the game, such as `GTA5.exe`. Without it games go to the last track.
-    pub game: Option<String>,
+    /// While there is none, games go to the last track.
+    pub game: CurrentGame,
     /// Executable names of voice chats.
     pub voice: Vec<String>,
     /// Executable names of programs that only pass on the sound of others, such as virtual mixers.
@@ -52,7 +76,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            game: None,
+            game: CurrentGame::default(),
             voice: [
                 "Discord.exe",
                 "DiscordPTB.exe",
@@ -304,8 +328,8 @@ fn scan(config: &AudioConfig, stop: &AtomicBool, sender: &Sender<Event>, ready: 
     let Ok(_thread) = AudioThread::background() else {
         return;
     };
-    let rules = Rules {
-        game: config.game.clone(),
+    let mut rules = Rules {
+        game: None,
         voice: config.voice.clone(),
         ignored: config.ignored.clone(),
     };
@@ -314,6 +338,7 @@ fn scan(config: &AudioConfig, stop: &AtomicBool, sender: &Sender<Event>, ready: 
     let mut failed: HashMap<Key, Instant> = HashMap::new();
     let mut ready = Some(ready);
     while !stop.load(Ordering::Relaxed) {
+        rules.game = config.game.get();
         // The audio service can be down or restart; try again on the next round.
         if watcher.is_none() {
             watcher = Watcher::new().ok();

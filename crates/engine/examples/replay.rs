@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         fps: 60,
         encoder: None,
         audio: Some(AudioConfig {
-            game,
+            game: game.into(),
             ..Default::default()
         }),
         replay: Some(ReplayConfig {

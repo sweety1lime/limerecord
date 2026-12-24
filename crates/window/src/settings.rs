@@ -65,7 +65,7 @@ fn displays() -> windows::core::Result<Displays> {
                     ("h264_nvenc", "H.264"),
                 ],
                 0x1002 => &[("hevc_amf", "HEVC"), ("h264_amf", "H.264")],
-                _ => &[],
+                _ => &[("hevc_mf", "HEVC"), ("h264_mf", "H.264")],
             };
             for encoder in vendor {
                 if !encoders.contains(encoder) {

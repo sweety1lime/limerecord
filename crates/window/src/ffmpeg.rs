@@ -27,7 +27,7 @@ pub struct Encoder {
 }
 
 /// Encoders of H.264, which plays everywhere, from the fastest down to the one that always works.
-const ENCODERS: [Encoder; 4] = [
+const ENCODERS: [Encoder; 5] = [
     Encoder {
         options: &["h264_nvenc", "-preset", "p4", "-rc", "vbr"],
         fast: &["-preset", "p1"],
@@ -35,6 +35,10 @@ const ENCODERS: [Encoder; 4] = [
     Encoder {
         options: &["h264_amf", "-quality", "balanced", "-rc", "vbr_peak"],
         fast: &["-quality", "speed"],
+    },
+    Encoder {
+        options: &["h264_qsv", "-preset", "medium"],
+        fast: &["-preset", "veryfast"],
     },
     Encoder {
         options: &["h264_mf", "-rate_control", "pc_vbr"],

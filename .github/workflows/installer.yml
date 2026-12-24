@@ -1,0 +1,46 @@
+name: installer
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - installer/**
+      - scripts/**
+      - .github/workflows/installer.yml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: deps/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: installer-${{ hashFiles('Cargo.lock') }}
+      - name: FFmpeg
+        shell: powershell
+        run: if (-not (Test-Path deps\ffmpeg\bin)) { scripts\fetch-ffmpeg.ps1 }
+      - name: Build and pack
+        shell: powershell
+        run: scripts\installer.ps1
+      - name: Install, update, uninstall
+        shell: powershell
+        run: scripts\test-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LimeRecord
+          path: target/LimeRecord-*-setup.exe
+          # It is packed already.
+          compression-level: 0
+          retention-days: 30

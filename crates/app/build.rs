@@ -8,6 +8,18 @@ const LIBRARIES: [&str; 4] = ["avcodec-", "avformat-", "avutil-", "swresample-"]
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    // The name and the icon that Windows shows in the task manager and in the list of autostart.
+    let icon = "../window/icons/icon.ico";
+    println!("cargo::rerun-if-changed={icon}");
+    let mut resource = tauri_winres::WindowsResource::new();
+    resource
+        .set_icon(icon)
+        .set("ProductName", "LimeRecord")
+        .set("FileDescription", "LimeRecord");
+    resource
+        .compile()
+        .expect("cannot give the program its icon");
+
     println!("cargo::rerun-if-env-changed=FFMPEG_DIR");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         for library in ["avcodec-63", "avformat-63", "avutil-61"] {

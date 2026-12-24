@@ -46,6 +46,22 @@ impl EncoderChoice {
                 ("b", "0"),
             ],
             "hevc_amf" | "h264_amf" => &[("rc", "cqp"), ("qp_i", "20"), ("qp_p", "22")],
+            // What the graphics driver offers to Windows. This quality looks like the settings for
+            // NVENC. Drivers that cannot hold quality keep to the bitrate, others ignore it.
+            "hevc_mf" => &[
+                ("hw_encoding", "1"),
+                ("rate_control", "quality"),
+                ("quality", "70"),
+                ("b", "50000000"),
+            ],
+            "h264_mf" => &[
+                ("hw_encoding", "1"),
+                ("rate_control", "quality"),
+                ("quality", "70"),
+                ("b", "50000000"),
+                // High. By itself it takes Baseline, which needs the most bits.
+                ("profile", "100"),
+            ],
             _ => &[],
         };
         Self {
@@ -66,12 +82,13 @@ const NVENC: &[(&str, &str)] = &[
 ];
 
 /// Encoders to try on a GPU from this PCI vendor, best first. H.264 covers cards that are too old
-/// for HEVC.
+/// for HEVC. Media Foundation serves Intel, whose own encoder in FFmpeg does not take Direct3D 11
+/// textures, and drivers too old for the interfaces of NVIDIA and AMD.
 pub fn default_encoders(vendor: u32) -> Vec<EncoderChoice> {
     let names: &[&str] = match vendor {
-        0x10DE => &["hevc_nvenc", "h264_nvenc"],
-        0x1002 => &["hevc_amf", "h264_amf"],
-        _ => &[],
+        0x10DE => &["hevc_nvenc", "h264_nvenc", "hevc_mf", "h264_mf"],
+        0x1002 => &["hevc_amf", "h264_amf", "hevc_mf", "h264_mf"],
+        _ => &["hevc_mf", "h264_mf"],
     };
     names
         .iter()

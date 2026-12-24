@@ -1,0 +1,41 @@
+name: checks
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md"]
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # The same build of Windows as Windows 11 24H2. There is no graphics card and no sound card;
+    # the tests need neither.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: deps/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: checks-${{ hashFiles('Cargo.lock') }}
+      - name: FFmpeg
+        shell: powershell
+        run: if (-not (Test-Path deps\ffmpeg\bin)) { scripts\fetch-ffmpeg.ps1 }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Pages of the window
+        shell: bash
+        run: for page in crates/window/ui/*.js; do node --check --input-type=module < "$page"; done

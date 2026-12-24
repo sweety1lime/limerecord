@@ -292,9 +292,7 @@ fn open_encoder(
     fps: u32,
     adapter: &str,
 ) -> Result<(VideoEncoder, EncoderChoice)> {
-    let mut failure = Error::Unsupported(format!(
-        "no encoder is set up for {adapter} yet; name one explicitly"
-    ));
+    let mut failure = None;
     for choice in choices {
         let config = EncoderConfig {
             encoder: &choice.name,
@@ -304,10 +302,13 @@ fn open_encoder(
         };
         match VideoEncoder::new(pool, &config) {
             Ok(encoder) => return Ok((encoder, choice)),
-            Err(e) => failure = e,
+            // The first one suits the card best, so its reason tells the most.
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
         }
     }
-    Err(failure)
+    Err(failure.unwrap_or_else(|| Error::Unsupported(format!("no encoder is known for {adapter}"))))
 }
 
 struct Capture {

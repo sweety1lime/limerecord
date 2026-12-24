@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, MENU_ITEM_FLAGS,
     MF_CHECKED, MF_DEFAULT, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -424,6 +424,10 @@ unsafe extern "system" fn procedure(
                 let text = "Значок в области уведомлений, рядом с часами.";
                 tray.notice(NIIF_INFO, "LimeRecord уже работает", text);
             });
+        }
+        // The installer asks for this, and so does Windows when it ends programs.
+        WM_CLOSE => {
+            choose(QUIT);
         }
         // Windows is shutting down and may end the program as soon as this returns. It waits five
         // seconds at most.

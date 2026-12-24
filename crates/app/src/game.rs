@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use limerecord_common::settings::Games;
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -19,8 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, WS_CAPTION,
 };
 use windows::core::{HSTRING, Owned, PWSTR};
-
-use crate::settings::Games;
 
 /// Programs that fill the screen without being games.
 const NOT_GAMES: &[&str] = &[

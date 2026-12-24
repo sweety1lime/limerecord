@@ -3,10 +3,15 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use limerecord_common::paths::{self, Paths};
+use limerecord_common::recorder::{
+    Action, CLASS, RECORDER, State, WINDOW, WM_ACTION, WM_AGAIN, WM_STATE,
+};
+use limerecord_common::settings::{Hotkeys, Settings};
+use limerecord_common::{autostart, hotkey};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
@@ -17,32 +22,26 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    MF_CHECKED, MF_DEFAULT, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
     WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::controller::{Command, Event, Status, clips_folder};
+use crate::controller::{Command, Event, Status};
 use crate::icon::{self, Look};
-use crate::paths::Paths;
-use crate::settings::{Hotkeys, Settings};
-use crate::{autostart, hotkey};
 
-pub const CLASS: PCWSTR = w!("LimeRecord");
 /// From the icon.
 const WM_ICON: u32 = WM_APP + 1;
 /// There are events from the controller.
 const WM_EVENTS: u32 = WM_APP + 2;
-/// The program was started a second time.
-pub const WM_AGAIN: u32 = WM_APP + 3;
 
-const SAVE_REPLAY: usize = 1;
-const RECORD: usize = 2;
+const SAVE_REPLAY: usize = Action::SaveReplay as usize;
+const RECORD: usize = Action::ToggleRecording as usize;
 const REPLAY: usize = 3;
 const FOLDER: usize = 4;
-const SETTINGS: usize = 5;
+const OPEN: usize = 5;
 const AUTOSTART: usize = 6;
 const QUIT: usize = 7;
 
@@ -148,7 +147,7 @@ impl Tray {
             hIcon: self.icon,
             ..Default::default()
         };
-        copy(&format!("LimeRecord — {}", self.summary()), &mut data.szTip);
+        copy(&format!("LimeRecord: {}", self.summary()), &mut data.szTip);
         data
     }
 
@@ -280,6 +279,7 @@ impl Tray {
         let items: [(MENU_ITEM_FLAGS, usize, String); 11] = [
             (MF_GRAYED, 0, summary),
             line.clone(),
+            (MF_DEFAULT, OPEN, "Открыть LimeRecord".into()),
             (
                 enabled(status.ready),
                 SAVE_REPLAY,
@@ -293,7 +293,6 @@ impl Tray {
             ),
             line.clone(),
             (MF_STRING, FOLDER, "Папка с клипами".into()),
-            (MF_STRING, SETTINGS, "Настройки".into()),
             (
                 checked(autostart::is_enabled()),
                 AUTOSTART,
@@ -319,7 +318,7 @@ impl Tray {
             REPLAY => self.command(Command::ToggleReplay),
             QUIT => self.command(Command::Quit),
             AUTOSTART => {
-                if let Err(e) = autostart::set(!autostart::is_enabled()) {
+                if let Err(e) = switch_autostart() {
                     self.notice(NIIF_WARNING, "Автозапуск не изменён", &e);
                 }
             }
@@ -332,16 +331,19 @@ impl Tray {
 fn choose(item: usize) {
     match item {
         FOLDER => {
-            if let Some(folder) = with(|tray| clips_folder(&tray.settings)) {
+            if let Some(folder) = with(|tray| paths::clips(&tray.settings)) {
                 let _ = fs::create_dir_all(&folder);
-                open(&folder, None);
+                let folder = HSTRING::from(folder.as_path());
+                let none = PCWSTR::null();
+                unsafe { ShellExecuteW(None, none, &folder, none, none, SW_SHOWNORMAL) };
             }
         }
-        // Windows has no program for .toml files by default.
-        SETTINGS => {
-            if let Some(file) = with(|tray| tray.paths.settings.clone()) {
-                open(Path::new("notepad.exe"), Some(&file));
-            }
+        OPEN => {
+            with(|tray| {
+                if let Err(e) = tray.paths.start(WINDOW) {
+                    tray.notice(NIIF_WARNING, "Окно не открылось", &format!("{WINDOW}: {e}"));
+                }
+            });
         }
         _ => {
             with(|tray| tray.choose(item));
@@ -349,20 +351,9 @@ fn choose(item: usize) {
     }
 }
 
-fn open(what: &Path, argument: Option<&Path>) {
-    let argument = argument.map(|path| HSTRING::from(format!("\"{}\"", path.display())));
-    unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR::null(),
-            &HSTRING::from(what),
-            argument
-                .as_ref()
-                .map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
+fn switch_autostart() -> std::result::Result<(), String> {
+    let program = paths::beside(RECORDER).map_err(|e| e.to_string())?;
+    autostart::set((!autostart::is_enabled()).then_some(&*program))
 }
 
 /// Copies as much of `text` as fits, with the NUL at the end.
@@ -413,8 +404,20 @@ unsafe extern "system" fn procedure(
         WM_HOTKEY => {
             choose(wparam.0);
         }
-        WM_ICON if [WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU].contains(&(lparam.0 as u32)) => {
+        WM_ICON if lparam.0 as u32 == WM_LBUTTONUP => choose(OPEN),
+        WM_ICON if [WM_RBUTTONUP, WM_CONTEXTMENU].contains(&(lparam.0 as u32)) => {
             open_menu(window);
+        }
+        WM_ACTION if Action::from_number(wparam.0).is_some() => choose(wparam.0),
+        WM_STATE => {
+            let status = with(|tray| tray.status.clone()).unwrap_or_default();
+            let state = State {
+                running: true,
+                wanted: status.wanted,
+                ready: status.ready,
+                recording: status.recording,
+            };
+            return LRESULT(state.to_number() as isize);
         }
         WM_AGAIN => {
             with(|tray| {

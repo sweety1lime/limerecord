@@ -1,0 +1,106 @@
+//! The settings page.
+
+use limerecord_common::autostart;
+use limerecord_common::paths;
+use limerecord_common::recorder::RECORDER;
+use limerecord_common::settings::Settings;
+use serde::Serialize;
+use tauri::{State, WebviewWindow};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+use crate::{App, Result, background, shell};
+
+#[derive(Serialize)]
+pub struct Page {
+    settings: Settings,
+    /// What is wrong with the file; `settings` are then the usual ones.
+    error: Option<String>,
+    autostart: bool,
+    /// Where the clips go when no folder is set.
+    usual_folder: String,
+    /// In the order the recorder counts them.
+    monitors: Vec<String>,
+    encoders: Vec<(&'static str, &'static str)>,
+}
+
+#[tauri::command]
+pub async fn settings_read(app: State<'_, App>) -> Result<Page> {
+    let (settings, error) = match Settings::load(&app.paths.settings) {
+        Ok(settings) => (settings, None),
+        Err(e) => (Settings::default(), Some(e)),
+    };
+    background(move || {
+        let (monitors, encoders) = displays().unwrap_or_default();
+        Ok(Page {
+            settings,
+            error,
+            autostart: autostart::is_enabled(),
+            usual_folder: paths::clips(&Settings::default()).display().to_string(),
+            monitors,
+            encoders,
+        })
+    })
+    .await
+}
+
+type Displays = (Vec<String>, Vec<(&'static str, &'static str)>);
+
+/// The monitors and the encoders of the cards they are connected to.
+fn displays() -> windows::core::Result<Displays> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let (mut monitors, mut encoders) = (Vec::new(), Vec::new());
+    for adapter in (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok()) {
+        for output in (0..).map_while(|i| unsafe { adapter.EnumOutputs(i) }.ok()) {
+            let monitor = unsafe { output.GetDesc()? };
+            if !monitor.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let area = monitor.DesktopCoordinates;
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            monitors.push(format!("{width}×{height}"));
+            let vendor: &[_] = match unsafe { adapter.GetDesc1()? }.VendorId {
+                0x10DE => &[
+                    ("hevc_nvenc", "HEVC"),
+                    ("av1_nvenc", "AV1"),
+                    ("h264_nvenc", "H.264"),
+                ],
+                0x1002 => &[("hevc_amf", "HEVC"), ("h264_amf", "H.264")],
+                _ => &[],
+            };
+            for encoder in vendor {
+                if !encoders.contains(encoder) {
+                    encoders.push(*encoder);
+                }
+            }
+        }
+    }
+    Ok((monitors, encoders))
+}
+
+/// The recorder notices the change of the file by itself.
+#[tauri::command]
+pub async fn settings_save(
+    app: State<'_, App>,
+    settings: serde_json::Value,
+    autostart: bool,
+) -> Result<()> {
+    let settings: Settings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    settings.save(&app.paths.settings)?;
+    if autostart != autostart::is_enabled() {
+        let program = paths::beside(RECORDER).map_err(|e| e.to_string())?;
+        autostart::set(autostart.then_some(&*program))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn settings_folder(window: WebviewWindow) -> Result<Option<std::path::PathBuf>> {
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    background(move || shell::pick_folder(owner)).await
+}
+
+/// Opens the file for whoever prefers it.
+#[tauri::command]
+pub async fn settings_file(app: State<'_, App>) -> Result<()> {
+    shell::edit(&app.paths.settings)
+}

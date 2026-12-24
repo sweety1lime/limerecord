@@ -1,0 +1,110 @@
+//! How the window talks to the recorder: through messages to the invisible window that the
+//! recorder keeps for its icon.
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP,
+};
+use windows::core::{PCWSTR, w};
+
+/// File names of the two programs, which lie in one folder.
+pub const RECORDER: &str = "limerecord.exe";
+pub const WINDOW: &str = "limerecord-window.exe";
+
+/// Class of the recorder's window.
+pub const CLASS: PCWSTR = w!("LimeRecord");
+/// The program was started a second time.
+pub const WM_AGAIN: u32 = WM_APP + 3;
+/// Carries an [`Action`].
+pub const WM_ACTION: u32 = WM_APP + 4;
+/// Asks for the [`State`].
+pub const WM_STATE: u32 = WM_APP + 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Action {
+    SaveReplay = 1,
+    ToggleRecording = 2,
+}
+
+impl Action {
+    pub fn from_number(number: usize) -> Option<Self> {
+        [Action::SaveReplay, Action::ToggleRecording]
+            .into_iter()
+            .find(|action| *action as usize == number)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct State {
+    /// Whether the program runs at all.
+    pub running: bool,
+    /// Whether a replay should be kept.
+    pub wanted: bool,
+    /// Whether it is.
+    pub ready: bool,
+    pub recording: bool,
+}
+
+impl State {
+    pub fn to_number(self) -> usize {
+        [self.running, self.wanted, self.ready, self.recording]
+            .into_iter()
+            .enumerate()
+            .map(|(bit, on)| (on as usize) << bit)
+            .sum()
+    }
+
+    fn from_number(number: usize) -> Self {
+        let bit = |bit: usize| number >> bit & 1 != 0;
+        Self {
+            running: bit(0),
+            wanted: bit(1),
+            ready: bit(2),
+            recording: bit(3),
+        }
+    }
+}
+
+fn find() -> Option<HWND> {
+    unsafe { FindWindowW(CLASS, PCWSTR::null()) }.ok()
+}
+
+/// Asks the recorder. One that is not there or does not answer is not running.
+pub fn state() -> State {
+    let mut answer = 0usize;
+    if let Some(window) = find() {
+        let (none, long) = (WPARAM(0), LPARAM(0));
+        let answer = Some(&raw mut answer);
+        unsafe { SendMessageTimeoutW(window, WM_STATE, none, long, SMTO_ABORTIFHUNG, 500, answer) };
+    }
+    State::from_number(answer)
+}
+
+fn post(message: u32, value: usize) -> bool {
+    find().is_some_and(|window| {
+        unsafe { PostMessageW(Some(window), message, WPARAM(value), LPARAM(0)) }.is_ok()
+    })
+}
+
+/// Whether there is a recorder to carry it out.
+pub fn send(action: Action) -> bool {
+    post(WM_ACTION, action as usize)
+}
+
+/// Makes the recorder that already runs show itself.
+pub fn announce() -> bool {
+    post(WM_AGAIN, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_survive_the_way() {
+        for number in 0..16 {
+            assert_eq!(State::from_number(number).to_number(), number);
+        }
+    }
+}

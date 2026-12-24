@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>LimeRecord</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<header>
+  <button id="home" class="home" title="К списку клипов">
+    <svg id="slice" viewBox="-1 -1 2 2" aria-hidden="true">
+      <circle r=".97" class="peel"/><circle r=".78" class="pith"/><circle r=".64" class="flesh"/>
+      <path class="lines" d="M0-.7V.7M-.61-.35.61.35M-.61.35.61-.35"/>
+      <circle class="dot" cx=".5" cy=".5" r=".42"/>
+    </svg>
+    <span>LimeRecord</span>
+  </button>
+  <p id="state" role="status"></p>
+  <div class="actions">
+    <button id="start" hidden>Запустить запись экрана</button>
+    <button id="save" hidden>Сохранить откат</button>
+    <button id="record" hidden>Начать запись</button>
+    <button id="to-settings">Настройки</button>
+  </div>
+</header>
+<main id="page"></main>
+<div id="note" role="alert" hidden></div>
+<dialog id="ask"><form method="dialog"><p></p><div class="actions"><button value="yes"></button><button value="no">Отмена</button></div></form></dialog>
+</body>
+</html>

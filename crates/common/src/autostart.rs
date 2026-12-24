@@ -1,6 +1,6 @@
 //! Starting with Windows, through the user's own Run key in the registry.
 
-use std::env;
+use std::path::Path;
 
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -25,9 +25,9 @@ pub fn is_enabled() -> bool {
     .is_ok()
 }
 
-pub fn set(enabled: bool) -> Result<(), String> {
-    let result = if enabled {
-        let program = env::current_exe().map_err(|e| e.to_string())?;
+/// Starts `program` with Windows from now on, or nothing.
+pub fn set(program: Option<&Path>) -> Result<(), String> {
+    let result = if let Some(program) = program {
         let command = HSTRING::from(format!("\"{}\"", program.display()));
         // The size includes the NUL at the end.
         let size = (command.len() as u32 + 1) * 2;

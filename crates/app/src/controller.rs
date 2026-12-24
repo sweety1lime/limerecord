@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
+use limerecord_common::paths::{self, Paths};
+use limerecord_common::settings::{Audio, Replay, Settings, Video};
 use limerecord_engine::audio::tracks::{AudioConfig, CurrentGame};
 use limerecord_engine::d3d::displays;
 use limerecord_engine::encode::EncoderChoice;
@@ -15,8 +17,6 @@ use limerecord_engine::replay::ReplayConfig;
 use limerecord_engine::{Error, Result};
 
 use crate::game::{Detector, folder_name};
-use crate::paths::{self, Paths};
-use crate::settings::{self, Audio, Replay, Settings, Video};
 use crate::sound::{self, Signal};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -385,17 +385,16 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     fn toggle_replay(&mut self) {
-        let enabled = !self.settings.replay.enabled;
-        if let Err(e) = settings::write_replay_enabled(&self.paths.settings, enabled) {
+        self.settings.replay.enabled = !self.settings.replay.enabled;
+        if let Err(e) = self.settings.save(&self.paths.settings) {
             self.notice("Настройки не сохранены", &e);
         }
-        self.settings.replay.enabled = enabled;
         self.retry = None;
     }
 
     /// A new file in the folder of the game.
     fn file(&self, kind: &str) -> Result<PathBuf> {
-        let folder = clips_folder(&self.settings).join(match &self.title {
+        let folder = paths::clips(&self.settings).join(match &self.title {
             Some(title) => folder_name(title),
             None => "Рабочий стол".into(),
         });
@@ -447,10 +446,12 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Where the folders of the games are.
-pub fn clips_folder(settings: &Settings) -> PathBuf {
-    match settings.files.folder.as_str() {
-        "" => paths::videos().unwrap_or_default().join("LimeRecord"),
-        folder => folder.into(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_and_engine_know_the_same_voice_chats() {
+        assert_eq!(Audio::default().voice, AudioConfig::default().voice);
     }
 }

@@ -5,33 +5,27 @@
 
 #![windows_subsystem = "windows"]
 
-mod autostart;
 mod controller;
 mod game;
-mod hotkey;
 mod icon;
-mod paths;
-mod settings;
 mod sound;
 mod tray;
 
-use std::path::PathBuf;
 use std::sync::mpsc;
-use std::{env, panic, thread};
+use std::{panic, thread};
 
+use limerecord_common::paths::Paths;
+use limerecord_common::recorder;
 use limerecord_engine::audio::worker;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW,
-};
-use windows::core::{HSTRING, Owned, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HSTRING, Owned, w};
 
 use crate::controller::Controller;
-use crate::paths::Paths;
 
 fn main() {
     worker::init();
@@ -54,9 +48,7 @@ fn run() -> Result<(), String> {
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let mutex = Owned::new(mutex.map_err(|e| e.message())?);
         if exists {
-            if let Ok(window) = FindWindowW(tray::CLASS, PCWSTR::null()) {
-                let _ = PostMessageW(Some(window), tray::WM_AGAIN, WPARAM(0), LPARAM(0));
-            }
+            recorder::announce();
             return Ok(());
         }
         // Window sizes are compared with monitors in physical pixels.
@@ -64,15 +56,7 @@ fn run() -> Result<(), String> {
         mutex
     };
 
-    let mut args = env::args_os().skip(1);
-    let folder = match args.next() {
-        Some(arg) if arg == "--data" => Some(PathBuf::from(
-            args.next().ok_or("после --data нужна папка")?,
-        )),
-        Some(arg) => return Err(format!("неизвестный параметр {}", arg.display())),
-        None => None,
-    };
-    let paths = Paths::new(folder).map_err(|e| e.to_string())?;
+    let paths = Paths::from_arguments()?;
     let log = paths.clone();
     panic::set_hook(Box::new(move |info| log.log(&format!("panic: {info}"))));
 

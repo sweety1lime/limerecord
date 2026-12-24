@@ -1,14 +1,17 @@
-//! Where the program keeps its files.
+//! Where the programs keep their files.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, io};
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+use crate::settings::Settings;
 
 /// The log starts afresh when it has grown past this.
 const LOG_LIMIT: u64 = 1 << 20;
@@ -19,22 +22,24 @@ pub struct Paths {
     pub log: PathBuf,
     /// Long replays until they are saved or outdated.
     pub buffer: PathBuf,
+    /// Pictures and lengths of the clips in the list.
+    pub previews: PathBuf,
+    /// Given with `--data`.
+    folder: Option<PathBuf>,
 }
 
 impl Paths {
     /// Everything in `folder`, or in the user's folders for application data.
-    pub fn new(folder: Option<PathBuf>) -> io::Result<Self> {
+    fn new(folder: Option<PathBuf>) -> io::Result<Self> {
         let user = |name: &str| {
             env::var_os(name)
                 .map(|path| PathBuf::from(path).join("LimeRecord"))
                 .ok_or_else(|| io::Error::other(format!("{name} is not set")))
         };
-        let (roaming, local) = match folder {
-            // Another program may start this one from another folder.
-            Some(folder) => {
-                let folder = std::path::absolute(folder)?;
-                (folder.clone(), folder)
-            }
+        // The other program may be started from another folder.
+        let folder = folder.map(std::path::absolute).transpose()?;
+        let (roaming, local) = match &folder {
+            Some(folder) => (folder.clone(), folder.clone()),
             None => (user("APPDATA")?, user("LOCALAPPDATA")?),
         };
         fs::create_dir_all(&roaming)?;
@@ -43,11 +48,35 @@ impl Paths {
             settings: roaming.join("settings.toml"),
             log: local.join("log.txt"),
             buffer: local.join("buffer"),
+            previews: local.join("previews"),
+            folder,
         };
         if fs::metadata(&paths.log).is_ok_and(|m| m.len() > LOG_LIMIT) {
             let _ = fs::remove_file(&paths.log);
         }
         Ok(paths)
+    }
+
+    /// Takes `--data FOLDER` from the command line.
+    pub fn from_arguments() -> Result<Self, String> {
+        let mut args = env::args_os().skip(1);
+        let folder = match args.next() {
+            Some(arg) if arg == "--data" => {
+                Some(args.next().ok_or("после --data нужна папка")?.into())
+            }
+            Some(arg) => return Err(format!("неизвестный параметр {}", arg.display())),
+            None => None,
+        };
+        Self::new(folder).map_err(|e| e.to_string())
+    }
+
+    /// Starts the other program, which lies in the same folder, with the same files.
+    pub fn start(&self, program: &str) -> io::Result<()> {
+        let mut command = Command::new(beside(program)?);
+        if let Some(folder) = &self.folder {
+            command.arg("--data").arg(folder);
+        }
+        command.spawn().map(|_| ())
     }
 
     pub fn log(&self, line: &str) {
@@ -58,8 +87,21 @@ impl Paths {
     }
 }
 
+/// A program in the folder of this one.
+pub fn beside(program: &str) -> io::Result<PathBuf> {
+    Ok(env::current_exe()?.with_file_name(program))
+}
+
+/// Where the folders of the games are.
+pub fn clips(settings: &Settings) -> PathBuf {
+    match settings.files.folder.as_str() {
+        "" => videos().unwrap_or_default().join("LimeRecord"),
+        folder => folder.into(),
+    }
+}
+
 /// The user's folder for videos.
-pub fn videos() -> Option<PathBuf> {
+fn videos() -> Option<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
         let text = String::from_utf16_lossy(path.as_wide());

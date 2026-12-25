@@ -8,6 +8,8 @@ const LIBRARIES: [&str; 4] = ["avcodec-", "avformat-", "avutil-", "swresample-"]
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    // Not every computer has the Visual C++ redistributable.
+    static_vcruntime::metabuild();
     // The name and the icon that Windows shows in the task manager and in the list of autostart.
     let icon = "../window/icons/icon.ico";
     println!("cargo::rerun-if-changed={icon}");

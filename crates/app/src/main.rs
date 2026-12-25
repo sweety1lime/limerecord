@@ -17,6 +17,7 @@ use std::{panic, thread};
 use limerecord_common::paths::Paths;
 use limerecord_common::recorder;
 use limerecord_engine::audio::worker;
+use limerecord_engine::encode::log_ffmpeg;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -59,6 +60,8 @@ fn run() -> Result<(), String> {
     let paths = Paths::from_arguments()?;
     let log = paths.clone();
     panic::set_hook(Box::new(move |info| log.log(&format!("panic: {info}"))));
+    let log = paths.clone();
+    log_ffmpeg(move |line| log.log(line));
 
     let (commands_in, commands) = mpsc::channel();
     let (events_in, events) = mpsc::channel();

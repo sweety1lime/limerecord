@@ -1,0 +1,7 @@
+# One compiler for every computer and for GitHub: each new version of clippy finds something new to
+# complain about, and the checks would fail without a change in the code.
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]

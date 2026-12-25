@@ -9,6 +9,7 @@ on:
       - scripts/**
       - .github/workflows/installer.yml
       - Cargo.lock
+      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:

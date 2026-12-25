@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory1, IDXGIOutput1,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
@@ -55,16 +55,34 @@ pub fn displays() -> Result<Vec<Display>> {
     found
 }
 
-fn enumerate_displays() -> Result<Vec<Display>> {
+/// The names of the graphics cards, those without a monitor too: a laptop may have two.
+pub fn graphics_cards() -> Result<Vec<String>> {
+    let software = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+    Ok(adapters()?
+        .iter()
+        .filter(|(_, desc)| desc.Flags & software == 0)
+        .map(|(_, desc)| wide_to_string(&desc.Description))
+        .collect())
+}
+
+fn adapters() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let mut found = Vec::new();
-    for adapter_index in 0.. {
-        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+    for index in 0.. {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
             Ok(adapter) => adapter,
             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(e) => return Err(e.into()),
         };
-        let adapter_desc = unsafe { adapter.GetDesc1()? };
+        let desc = unsafe { adapter.GetDesc1()? };
+        found.push((adapter, desc));
+    }
+    Ok(found)
+}
+
+fn enumerate_displays() -> Result<Vec<Display>> {
+    let mut found = Vec::new();
+    for (adapter, adapter_desc) in adapters()? {
         let adapter_name = wide_to_string(&adapter_desc.Description);
         for output_index in 0.. {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {

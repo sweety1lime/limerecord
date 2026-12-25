@@ -9,12 +9,15 @@ use std::time::{Duration, Instant, SystemTime};
 use limerecord_common::paths::{self, Paths};
 use limerecord_common::settings::{Audio, Replay, Settings, Video};
 use limerecord_engine::audio::tracks::{AudioConfig, CurrentGame};
-use limerecord_engine::d3d::displays;
+use limerecord_engine::d3d::{displays, graphics_cards};
 use limerecord_engine::encode::EncoderChoice;
 use limerecord_engine::output::{SavedFile, Saving};
 use limerecord_engine::recorder::{Recorder, RecorderConfig};
 use limerecord_engine::replay::ReplayConfig;
 use limerecord_engine::{Error, Result};
+
+use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
 use crate::game::{Detector, folder_name};
 use crate::sound::{self, Signal};
@@ -22,8 +25,12 @@ use crate::sound::{self, Signal};
 const TICK: Duration = Duration::from_millis(250);
 /// How often to look at the window in front and at the settings file.
 const LOOK: Duration = Duration::from_secs(1);
-/// How long to wait before starting the recorder again after a failure.
+/// How long to wait before starting the recorder again after a failure. The wait doubles as long as
+/// it keeps failing, up to a minute.
 const RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// A session of this length works. An encoder may open and still fail at its first frame.
+const PROOF: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -68,6 +75,7 @@ struct Plan {
 struct Session {
     recorder: Recorder,
     plan: Plan,
+    begun: Instant,
     /// Whether the user knows that the replay does not fit on the disk.
     cut: bool,
 }
@@ -82,9 +90,10 @@ pub struct Controller<E: Fn(Event)> {
     session: Option<Session>,
     recording: bool,
     saving: Vec<Saving>,
-    /// When to try again, after a failure.
+    /// When to try again, after a failure, and how long to wait after the next one.
     retry: Option<Instant>,
-    /// The latest failure, so that it is told once and not every five seconds.
+    wait: Duration,
+    /// The latest failure, so that it is told once and not at every attempt.
     failure: Option<String>,
     looked: Option<Instant>,
     /// Name of the game being played.
@@ -104,6 +113,7 @@ impl<E: Fn(Event)> Controller<E> {
             recording: false,
             saving: Vec::new(),
             retry: None,
+            wait: RETRY,
             failure: None,
             looked: None,
             title: None,
@@ -119,7 +129,7 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     pub fn run(mut self, commands: Receiver<Command>) {
-        self.paths.log("started");
+        self.introduce();
         loop {
             self.tick();
             match commands.recv_timeout(TICK) {
@@ -133,6 +143,34 @@ impl<E: Fn(Event)> Controller<E> {
         self.end_session();
         self.paths.log("stopped");
         (self.events)(Event::Stopped);
+    }
+
+    /// Writes down what a problem on this computer may depend on.
+    fn introduce(&self) {
+        let mut windows = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        let _ = unsafe { RtlGetVersion(&mut windows) };
+        self.paths.log(&format!(
+            "started, version {}, Windows {}.{}.{}",
+            env!("CARGO_PKG_VERSION"),
+            windows.dwMajorVersion,
+            windows.dwMinorVersion,
+            windows.dwBuildNumber
+        ));
+        for card in graphics_cards().unwrap_or_default() {
+            self.paths.log(&format!("graphics card: {card}"));
+        }
+        for display in displays().unwrap_or_default() {
+            self.paths.log(&format!(
+                "monitor: {}x{} on {}{}",
+                display.width,
+                display.height,
+                display.adapter_name,
+                if display.primary { ", main" } else { "" }
+            ));
+        }
     }
 
     fn tick(&mut self) {
@@ -179,7 +217,7 @@ impl<E: Fn(Event)> Controller<E> {
         match result {
             Ok(settings) => {
                 self.settings = settings;
-                self.retry = None;
+                self.forget_failures();
                 (self.events)(Event::Settings(Box::new(self.settings.clone())));
             }
             Err(e) => self.notice("Ошибка в настройках, действуют прежние", &e),
@@ -188,13 +226,15 @@ impl<E: Fn(Event)> Controller<E> {
 
     /// Starts, restarts or ends the session so that it fits the settings.
     fn keep_session(&mut self) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| !session.recorder.is_running())
-        {
-            self.end_session();
-            self.retry = Some(Instant::now() + RETRY);
+        if let Some(session) = &self.session {
+            let running = session.recorder.is_running();
+            if session.begun.elapsed() >= PROOF {
+                self.forget_failures();
+            }
+            if !running {
+                self.end_session();
+                self.try_later();
+            }
         }
         if let Some(session) = &mut self.session
             && session.recorder.is_replay_cut()
@@ -257,15 +297,15 @@ impl<E: Fn(Event)> Controller<E> {
                 self.session = Some(Session {
                     recorder,
                     plan,
+                    begun,
                     cut: false,
                 });
-                self.failure = None;
                 self.retry = None;
                 true
             }
             Err(e) => {
                 self.fail(e);
-                self.retry = Some(Instant::now() + RETRY);
+                self.try_later();
                 false
             }
         }
@@ -341,7 +381,12 @@ impl<E: Fn(Event)> Controller<E> {
 
     fn save_replay(&mut self) {
         let Some(session) = self.session.as_ref().filter(|s| s.plan.replay.is_some()) else {
-            self.notice("Откат не сохранён", "Откат сейчас выключен.");
+            let text = match &self.failure {
+                _ if !self.settings.replay.enabled => "Откат сейчас выключен.",
+                Some(failure) => failure,
+                None => "Экран ещё не записывается.",
+            };
+            self.notice("Откат не сохранён", text);
             return;
         };
         let saving = self
@@ -415,6 +460,17 @@ impl<E: Fn(Event)> Controller<E> {
             }
             Err(e) => self.notice("Клип не сохранён", &e.to_string()),
         }
+    }
+
+    fn try_later(&mut self) {
+        self.retry = Some(Instant::now() + self.wait);
+        self.wait = (self.wait * 2).min(LONGEST_RETRY);
+    }
+
+    fn forget_failures(&mut self) {
+        self.failure = None;
+        self.retry = None;
+        self.wait = RETRY;
     }
 
     /// Tells about a session that does not work, once until something changes.

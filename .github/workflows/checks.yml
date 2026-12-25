@@ -29,7 +29,7 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: checks-${{ hashFiles('Cargo.lock') }}
+          key: checks-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: FFmpeg
         shell: powershell
         run: if (-not (Test-Path deps\ffmpeg\bin)) { scripts\fetch-ffmpeg.ps1 }

@@ -1,8 +1,10 @@
 //! Hardware video encoding through FFmpeg. Frames live in a pool of NV12 textures on the capture GPU:
 //! the converter writes each one into a texture and the encoder reads it in place.
 
-use std::ffi::{CString, c_void};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 
 use limerecord_ffmpeg_sys as ff;
 use windows::Win32::Graphics::Direct3D11::{
@@ -137,6 +139,70 @@ pub fn set_ffmpeg_log_level(verbose: bool) {
         ff::AV_LOG_WARNING
     };
     unsafe { ff::av_log_set_level(level as i32) };
+}
+
+type Log = Box<dyn Fn(&str) + Send + Sync>;
+static LOG: OnceLock<Log> = OnceLock::new();
+
+/// Gives FFmpeg's errors to `log`, each one once, for programs without a console. The encoder that
+/// Media Foundation has chosen comes along: with two graphics cards it may be that of the wrong one.
+pub fn log_ffmpeg(log: impl Fn(&str) + Send + Sync + 'static) {
+    if LOG.set(Box::new(log)).is_ok() {
+        unsafe { ff::av_log_set_callback(Some(write_log)) };
+    }
+}
+
+unsafe extern "C" fn write_log(
+    source: *mut c_void,
+    level: c_int,
+    format: *const c_char,
+    arguments: ff::va_list,
+) {
+    /// An encoder that fails is tried again and again and says the same each time.
+    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    const LIMIT: usize = 100;
+
+    // The upper bits of the level may hold a colour.
+    // SAFETY: a format is a string that ends with a NUL.
+    let choice = unsafe { CStr::from_ptr(format) }
+        .to_bytes()
+        .starts_with(b"MFT name");
+    if level & 0xff > ff::AV_LOG_ERROR as c_int && !choice {
+        return;
+    }
+    let mut line = [0; 1024];
+    let mut begins = 1;
+    // SAFETY: FFmpeg hands over a valid format with its arguments, and ends the line with a NUL.
+    let line = unsafe {
+        let size = line.len() as c_int;
+        ff::av_log_format_line2(
+            source,
+            level,
+            format,
+            arguments,
+            line.as_mut_ptr(),
+            size,
+            &mut begins,
+        );
+        CStr::from_ptr(line.as_ptr()).to_string_lossy()
+    };
+    // `[hevc_nvenc @ 000001bc0454d0c0] message`: the address differs each time.
+    let text = match line.split_once(" @ ") {
+        Some((name, rest)) => match rest.split_once("] ") {
+            Some((_, message)) => format!("{name}] {message}"),
+            None => line.to_string(),
+        },
+        None => line.to_string(),
+    };
+    let text = text.trim();
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !text.is_empty()
+        && written.len() < LIMIT
+        && written.insert(text.into())
+        && let Some(log) = LOG.get()
+    {
+        log(text);
+    }
 }
 
 impl Codec {
@@ -444,4 +510,30 @@ fn frames_on(device: &ID3D11Device, width: u32, height: u32) -> Result<*mut ff::
 
 pub(crate) fn c_string(value: &str) -> Result<CString> {
     CString::new(value).map_err(|_| Error::Unsupported(format!("{value:?} contains a NUL byte")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_of_ffmpeg_are_logged_once() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        log_ffmpeg(|line| SEEN.lock().unwrap().push(line.into()));
+        for _ in 0..2 {
+            // No AAC encoder takes one sample a second, and FFmpeg says so in its log.
+            unsafe {
+                let codec = ff::avcodec_find_encoder_by_name(c"aac".as_ptr());
+                let mut context = ff::avcodec_alloc_context3(codec);
+                (*context).sample_rate = 1;
+                assert!(ff::avcodec_open2(context, codec, ptr::null_mut()) < 0);
+                ff::avcodec_free_context(&mut context);
+            }
+        }
+        let seen = SEEN.lock().unwrap();
+        let ours: Vec<_> = seen.iter().filter(|l| l.starts_with("[aac]")).collect();
+        assert!(!ours.is_empty(), "{seen:?}");
+        let different: BTreeSet<_> = ours.iter().collect();
+        assert_eq!(different.len(), ours.len(), "{seen:?}");
+    }
 }

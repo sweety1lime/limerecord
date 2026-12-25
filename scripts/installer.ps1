@@ -82,6 +82,13 @@ try {
     Copy-Item "$ffmpeg\LICENSE.txt" "$files\LICENSE-FFmpeg.txt"
     [System.IO.File]::WriteAllLines("$files\LICENSES-libraries.txt", [string[]](Get-Licenses $metadata), $utf8)
 
+    # A computer without the Visual C++ redistributable would not start such a program, and the ones
+    # it is built on have it.
+    foreach ($program in "limerecord.exe", "limerecord-window.exe") {
+        $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$files\$program"))
+        if ($text -match "(VCRUNTIME|MSVCP)140\w*\.dll") { throw "$program needs $($Matches[0])" }
+    }
+
     $remove = Get-ChildItem $files -File | ForEach-Object { "Delete `"`$INSTDIR\$($_.Name)`"" }
     [System.IO.File]::WriteAllLines("$work\remove.nsh", [string[]]$remove, $utf8)
 

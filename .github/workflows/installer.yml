@@ -19,12 +19,12 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: deps/ffmpeg
           key: ffmpeg-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: installer-${{ hashFiles('Cargo.lock') }}
@@ -37,7 +37,7 @@ jobs:
       - name: Install, update, uninstall
         shell: powershell
         run: scripts\test-installer.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: LimeRecord
           path: target/LimeRecord-*-setup.exe

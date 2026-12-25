@@ -16,7 +16,7 @@
 
 - Windows 10 и видеокарта с аппаратным кодировщиком. Кодировщик выбирается по видеокарте. Проверено на Windows 10 22H2 (сборка 19045) с GeForce RTX 4060 через NVENC (HEVC, H.264, AV1) и, до перехода на несколько потоков, с Radeon Vega 10 через AMF. Intel пишет через Media Foundation (`hevc_mf`, `h264_mf`): этот путь проверен на кодировщике NVIDIA, на самой Intel ещё нет. На Windows 11 запись ещё не проверялась.
 - Rust с тулчейном MSVC (проверено на 1.95 и 1.100) и Visual Studio Build Tools с компонентом «Разработка классических приложений на C++».
-- FFmpeg 9.1. Скрипт `scripts/fetch-ffmpeg.ps1` скачивает shared-сборку под LGPL от [BtbN](https://github.com/BtbN/FFmpeg-Builds) в `deps/ffmpeg`. Путь к ней прописан в `.cargo/config.toml`, а переменная окружения `FFMPEG_DIR` его переопределяет.
+- FFmpeg 9.1. Скрипт `scripts/fetch-ffmpeg.ps1` скачивает shared-сборку под LGPL от [BtbN](https://github.com/BtbN/FFmpeg-Builds) в `deps/ffmpeg`. Это закреплённая сборка с контрольной суммой, на ней всё и проверено; если её уже удалили, скрипт берёт последнюю. Путь к ней прописан в `.cargo/config.toml`, а переменная окружения `FFMPEG_DIR` его переопределяет.
 
 ## Установщик
 

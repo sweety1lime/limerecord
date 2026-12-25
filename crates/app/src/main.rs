@@ -6,7 +6,6 @@
 #![windows_subsystem = "windows"]
 
 mod controller;
-mod game;
 mod icon;
 mod sound;
 mod tray;

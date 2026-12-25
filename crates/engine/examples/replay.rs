@@ -109,7 +109,7 @@ fn main() -> Result<()> {
         match commands.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => match line.trim() {
                 "" | "s" => {
-                    let saved = recorder.save_replay(&file(&out, "replay")?)?;
+                    let saved = recorder.save_replay(&file(&out, "replay")?, None)?;
                     saving.push((saved, Instant::now()));
                 }
                 "r" if recording => {
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
     }
 
     let usage = monitor.finish()?;
-    let session = recorder.finish()?;
+    let session = recorder.finish().0?;
     for (saving, since) in saving {
         report(saving.wait(), since);
     }

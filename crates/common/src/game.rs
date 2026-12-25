@@ -1,10 +1,11 @@
-//! Telling which game is being played, from the window in front alone. Nothing here opens the
-//! game's memory or lists its modules, which anti-cheat software could take amiss.
+//! Telling games from other programs, from their windows alone. Nothing here opens the game's
+//! memory or lists its modules, which anti-cheat software could take amiss.
 
 use std::path::{Path, PathBuf};
 
-use limerecord_common::settings::Games;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use serde::Serialize;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -16,10 +17,14 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, WS_CAPTION,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, WINDOWPLACEMENT, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
-use windows::core::{HSTRING, Owned, PWSTR};
+use windows::core::{BOOL, HSTRING, Owned, PWSTR};
+
+use crate::recorder::{RECORDER, WINDOW};
+use crate::settings::Games;
 
 /// Programs that fill the screen without being games.
 const NOT_GAMES: &[&str] = &[
@@ -34,6 +39,12 @@ const NOT_GAMES: &[&str] = &[
     "LogonUI.exe",
     "ScreenClippingHost.exe",
     "SnippingTool.exe",
+    "Lightshot.exe",
+    "ShareX.exe",
+    "Greenshot.exe",
+    "Snipaste.exe",
+    "flameshot.exe",
+    "GameBar.exe",
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -57,6 +68,7 @@ const NOT_GAMES: &[&str] = &[
     "steam.exe",
     "steamwebhelper.exe",
     "EpicGamesLauncher.exe",
+    "EADesktop.exe",
     "wallpaper32.exe",
     "wallpaper64.exe",
     "POWERPNT.EXE",
@@ -85,7 +97,24 @@ const NOT_GAME_FOLDERS: &[&str] = &[
     "directxredist",
     "riot client",
     "wallpaper_engine",
+    "soundpad",
+    "lossless scaling",
+    "obs studio",
+    "steamvr",
 ];
+
+/// Files that lie next to a game, wherever it is installed: Steam's library, the Unity engine and
+/// the player of the videos in between.
+const GAME_FILES: &[&str] = &[
+    "steam_api64.dll",
+    "steam_api.dll",
+    "UnityPlayer.dll",
+    "bink2w64.dll",
+    "binkw64.dll",
+    "binkw32.dll",
+];
+/// How the Unreal engine ends the names of finished games.
+const UNREAL: &str = "-shipping.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
@@ -100,28 +129,113 @@ pub struct Game {
 #[derive(Default)]
 pub struct Detector {
     current: Option<Game>,
+    /// Whether it counts as a game because the settings say so.
+    named: bool,
+    in_front: bool,
 }
 
 impl Detector {
+    /// Looks at the window in front.
     pub fn update(&mut self, rules: &Games) -> Option<&Game> {
-        if let Some((pid, path, fullscreen)) = foreground()
-            && self.current.as_ref().is_none_or(|game| game.pid != pid)
-            && is_game(&path, fullscreen, rules)
+        let front = foreground();
+        if let Some((window, pid, path)) = &front
+            && self.current.as_ref().is_none_or(|game| game.pid != *pid)
+            && is_game(path, fills_monitor(*window), rules)
         {
+            let exe = file_name(path);
+            self.named = contains(&rules.include, &exe);
             self.current = Some(Game {
-                pid,
-                exe: file_name(&path),
-                title: title(&path),
+                pid: *pid,
+                exe,
+                title: title(path),
             });
         }
-        let gone = |game: &mut Game| !is_running(game.pid) || contains(&rules.exclude, &game.exe);
-        self.current.take_if(gone);
+        let named = self.named;
+        self.current
+            .take_if(|game| !is_running(game.pid) || !still_counts(&game.exe, named, rules));
+        let pid = front.map(|(_, pid, _)| pid);
+        self.in_front = pid.is_some() && pid == self.current.as_ref().map(|game| game.pid);
         self.current.as_ref()
+    }
+
+    /// Whether the window in front was that of the game at the last update.
+    pub fn is_in_front(&self) -> bool {
+        self.in_front
+    }
+}
+
+/// A running program, to choose from what counts as a game.
+#[derive(Debug, Clone, Serialize)]
+pub struct Program {
+    pub exe: String,
+    pub title: String,
+    /// Whether it counts as a game without anybody saying so.
+    pub game: bool,
+}
+
+/// The programs that have a window now, apart from this one and from Windows itself.
+pub fn programs() -> Vec<Program> {
+    unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: this is the list below, which outlives the call to EnumWindows.
+        unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
+        true.into()
+    }
+    let mut windows = Vec::<HWND>::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut windows as isize)) };
+
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let mut found = Vec::<Program>::new();
+    for window in windows.into_iter().filter(|window| is_listed(*window)) {
+        let Some((_, path)) = program(window) else {
+            continue;
+        };
+        let exe = file_name(&path);
+        if [RECORDER, WINDOW].contains(&exe.as_str())
+            || system
+                .as_ref()
+                .is_some_and(|system| path.starts_with(system))
+        {
+            continue;
+        }
+        let fullscreen = if unsafe { IsIconic(window) }.as_bool() {
+            would_fill_monitor(window)
+        } else {
+            fills_monitor(window)
+        };
+        let game = is_game(&path, fullscreen, &Games::default());
+        match found.iter_mut().find(|p| p.exe.eq_ignore_ascii_case(&exe)) {
+            Some(program) => program.game |= game,
+            None => found.push(Program {
+                title: title(&path),
+                exe,
+                game,
+            }),
+        }
+    }
+    found
+}
+
+/// Whether the taskbar would show this window.
+fn is_listed(window: HWND) -> bool {
+    unsafe {
+        let mut cloaked = 0u32;
+        let size = size_of_val(&cloaked) as u32;
+        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size);
+        IsWindowVisible(window).as_bool()
+            && cloaked == 0
+            && GetWindowTextLengthW(window) > 0
+            && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            && GetWindow(window, GW_OWNER).is_err()
     }
 }
 
 fn contains(names: &[String], exe: &str) -> bool {
     names.iter().any(|name| name.eq_ignore_ascii_case(exe))
+}
+
+/// Whether a game that has been recognised remains one when the rules change.
+fn still_counts(exe: &str, named: bool, rules: &Games) -> bool {
+    !contains(&rules.exclude, exe) && (!named || contains(&rules.include, exe))
 }
 
 fn is_game(path: &Path, fullscreen: bool, rules: &Games) -> bool {
@@ -135,7 +249,12 @@ fn is_game(path: &Path, fullscreen: bool, rules: &Games) -> bool {
     if NOT_GAMES.iter().any(|name| name.eq_ignore_ascii_case(&exe)) {
         return false;
     }
-    fullscreen || store_folder(path).is_some()
+    fullscreen
+        || store_folder(path).is_some()
+        || exe.to_ascii_lowercase().ends_with(UNREAL)
+        || GAME_FILES
+            .iter()
+            .any(|name| path.with_file_name(name).is_file())
 }
 
 /// The folder of the game within the store it comes from.
@@ -154,6 +273,10 @@ fn store_folder(path: &Path) -> Option<String> {
 }
 
 fn title(path: &Path) -> String {
+    // The one game that people play in Java.
+    if ["java.exe", "javaw.exe"].contains(&&*file_name(path).to_ascii_lowercase()) {
+        return "Minecraft".into();
+    }
     store_folder(path)
         .or_else(|| product_name(path))
         .unwrap_or_else(|| {
@@ -171,24 +294,28 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// The process of the window in front and whether that window fills its monitor without a frame.
-fn foreground() -> Option<(u32, PathBuf, bool)> {
-    unsafe {
-        let window = GetForegroundWindow();
-        if window.is_invalid() || IsIconic(window).as_bool() {
-            return None;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
-        Some((pid, image_path(pid)?, fills_monitor(window)))
+/// The window in front with its process.
+fn foreground() -> Option<(HWND, u32, PathBuf)> {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() || unsafe { IsIconic(window) }.as_bool() {
+        return None;
     }
+    let (pid, path) = program(window)?;
+    Some((window, pid, path))
 }
 
-fn fills_monitor(window: HWND) -> bool {
-    let mut area = RECT::default();
+/// The process a window belongs to, unless it is this one.
+fn program(window: HWND) -> Option<(u32, PathBuf)> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    Some((pid, image_path(pid)?))
+}
+
+/// The monitor of a window without a frame. Those with one do not fill the screen.
+fn monitor_of_frameless(window: HWND) -> Option<MONITORINFO> {
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -196,18 +323,44 @@ fn fills_monitor(window: HWND) -> bool {
     unsafe {
         let style = GetWindowLongW(window, GWL_STYLE) as u32;
         let handle = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        if style & WS_CAPTION.0 == WS_CAPTION.0
-            || GetWindowRect(window, &mut area).is_err()
-            || !GetMonitorInfoW(handle, &mut monitor).as_bool()
-        {
-            return false;
-        }
+        (style & WS_CAPTION.0 != WS_CAPTION.0 && GetMonitorInfoW(handle, &mut monitor).as_bool())
+            .then_some(monitor)
     }
+}
+
+fn fills_monitor(window: HWND) -> bool {
+    let mut area = RECT::default();
+    let Some(monitor) = monitor_of_frameless(window) else {
+        return false;
+    };
     let screen = monitor.rcMonitor;
-    area.left <= screen.left
+    unsafe { GetWindowRect(window, &mut area) }.is_ok()
+        && area.left <= screen.left
         && area.top <= screen.top
         && area.right >= screen.right
         && area.bottom >= screen.bottom
+}
+
+/// The same for a minimised window. Its size says little, because a game with a mode of its own
+/// leaves the monitor in another one, but it goes back into the corner of the screen.
+fn would_fill_monitor(window: HWND) -> bool {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let Some(monitor) = monitor_of_frameless(window) else {
+        return false;
+    };
+    if unsafe { GetWindowPlacement(window, &mut placement) }.is_err() {
+        return false;
+    }
+    // This rectangle is counted from the corner of the area that the taskbar leaves free.
+    let area = placement.rcNormalPosition;
+    let (work, screen) = (monitor.rcWork, monitor.rcMonitor);
+    area.left + work.left - screen.left <= screen.left
+        && area.top + work.top - screen.top <= screen.top
+        && area.right - area.left >= 640
+        && area.bottom - area.top >= 480
 }
 
 fn image_path(pid: u32) -> Option<PathBuf> {
@@ -302,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn the_programs_are_listed_once_and_without_windows_itself() {
+        let programs = programs();
+        for (index, program) in programs.iter().enumerate() {
+            let same = |other: &Program| other.exe.eq_ignore_ascii_case(&program.exe);
+            assert!(!programs[..index].iter().any(same), "{program:?} twice");
+            assert!(!program.title.is_empty(), "{program:?}");
+            let exe = program.exe.to_ascii_lowercase();
+            assert!(!["explorer.exe", RECORDER, WINDOW].contains(&&*exe));
+        }
+    }
+
+    #[test]
     fn full_screen_and_store_folders_make_a_game() {
         let none = rules(&[], &[]);
         let gta = Path::new(r"D:\Games\GTAV\GTA5.exe");
@@ -312,6 +477,33 @@ mod tests {
         let steam = Path::new(r"D:\SteamLibrary\steamapps\common\Hades II\Ship\Hades2.exe");
         assert!(is_game(steam, false, &none));
         assert_eq!(title(steam), "Hades II");
+    }
+
+    #[test]
+    fn a_game_is_known_by_what_lies_next_to_it() {
+        let none = rules(&[], &[]);
+        let folder = std::env::temp_dir().join(format!("limerecord-game-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let game = folder.join("game.exe");
+        assert!(!is_game(&game, false, &none));
+        std::fs::write(folder.join("steam_api64.dll"), "").unwrap();
+        assert!(is_game(&game, false, &none));
+        assert!(!is_game(&game, false, &rules(&[], &["game.exe"])));
+        assert!(!is_game(&folder.join("EADesktop.exe"), false, &none));
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let unreal = Path::new(r"D:\Games\Satisfactory\FactoryGame-Win64-Shipping.exe");
+        assert!(is_game(unreal, false, &none));
+        assert_eq!(title(Path::new(r"C:\jre\bin\javaw.exe")), "Minecraft");
+    }
+
+    #[test]
+    fn changed_rules_reach_the_game_that_runs() {
+        let (none, named) = (rules(&[], &[]), rules(&["Game.exe"], &[]));
+        assert!(still_counts("game.exe", true, &named));
+        assert!(!still_counts("game.exe", true, &none));
+        assert!(still_counts("game.exe", false, &none));
+        assert!(!still_counts("game.exe", false, &rules(&[], &["game.exe"])));
     }
 
     #[test]

@@ -36,7 +36,8 @@ function draw(now) {
       : state.wanted
         ? "Откат запускается"
         : "Откат выключен";
-  $("#state").textContent = state.recording ? `${words}. Идёт запись` : words;
+  const parts = [words, state.recording && "Идёт запись", state.game && `Игра: ${state.game}`];
+  $("#state").textContent = parts.filter(Boolean).join(". ");
   $("#start").hidden = state.running;
   $("#save").hidden = !state.ready;
   $("#record").hidden = !state.running;
@@ -45,7 +46,8 @@ function draw(now) {
 
 async function refresh() {
   if (document.hidden) return;
-  draw(await invoke("recorder_state"));
+  const [recorder, game] = await invoke("recorder_state");
+  draw({ ...recorder, game });
 }
 
 /** After a change of settings the header has to tell the new length. */

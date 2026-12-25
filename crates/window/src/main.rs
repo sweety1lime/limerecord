@@ -54,8 +54,8 @@ async fn background<T: Send + 'static>(
 }
 
 #[tauri::command]
-fn recorder_state() -> State {
-    recorder::state()
+fn recorder_state() -> (State, Option<String>) {
+    (recorder::state(), recorder::game())
 }
 
 #[tauri::command]
@@ -125,6 +125,7 @@ fn main() {
             settings::settings_read,
             settings::settings_save,
             settings::settings_folder,
+            settings::settings_programs,
             settings::settings_file,
         ])
         .setup(|app| {
@@ -138,16 +139,15 @@ fn main() {
                 .title("LimeRecord")
                 .inner_size(1180.0, 760.0)
                 .min_inner_size(720.0, 520.0)
-                .background_color(tauri::window::Color(15, 19, 12, 255));
-            let window = if is_hidden() {
-                window
-                    .position(-4000.0, 0.0)
-                    .focused(false)
-                    .skip_taskbar(true)
-            } else {
-                window
-            };
-            window.build()?;
+                .theme(Some(tauri::Theme::Dark))
+                .background_color(tauri::window::Color(15, 19, 12, 255))
+                .visible(!is_hidden())
+                .focused(!is_hidden())
+                .skip_taskbar(is_hidden())
+                .build()?;
+            if is_hidden() {
+                shell::show_out_of_sight(window.hwnd()?.0 as isize);
+            }
             Ok(())
         })
         .run(tauri::generate_context!());

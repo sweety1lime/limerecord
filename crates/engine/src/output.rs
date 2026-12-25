@@ -3,13 +3,13 @@
 //! One thread takes in the packets of all streams. A recording is written as they come. A replay
 //! is written by a thread of its own, so that gigabytes of it do not hold up anything else.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::encode::Packet;
 use crate::mux::{Muxer, Stream};
@@ -38,6 +38,8 @@ pub(crate) enum Message {
     },
     SaveReplay {
         path: PathBuf,
+        /// Nothing from before this moment is wanted.
+        since: Duration,
         until: Duration,
         reply: Sender<Result<SavedFile>>,
     },
@@ -69,6 +71,62 @@ impl Saving {
     }
 }
 
+/// The last minutes of a session that has ended. Until they are dropped they can be saved, as a
+/// file of their own: what follows them may have another size.
+pub struct Rest {
+    buffer: ReplayBuffer,
+    started: Instant,
+    ended: Instant,
+}
+
+impl Rest {
+    pub(crate) fn new(buffer: ReplayBuffer, started: Instant, ended: Instant) -> Self {
+        Self {
+            buffer,
+            started,
+            ended,
+        }
+    }
+
+    /// Drops what came before `since` and tells how much there is after it.
+    pub fn trim(&mut self, since: Option<Instant>) -> Duration {
+        let (from, end) = (self.ticks(since), self.ticks(Some(self.ended)));
+        self.buffer.forget(from);
+        let length = self.buffer.start().map_or(0, |start| end - start.max(from));
+        self.buffer.streams()[0].duration(length.max(0))
+    }
+
+    /// Writes what came after `since` to a file, in the background.
+    pub fn save(self, path: &Path, since: Option<Instant>) -> Result<Saving> {
+        let (reply, result) = mpsc::channel();
+        let path = path.to_path_buf();
+        thread::Builder::new()
+            .name("replay".into())
+            .spawn(move || {
+                let _ = reply.send(self.write(&path, since));
+            })?;
+        Ok(Saving(result))
+    }
+
+    fn write(&self, path: &Path, since: Option<Instant>) -> Result<SavedFile> {
+        let (streams, from) = (self.buffer.streams(), self.ticks(since));
+        let clip = self.buffer.clip(from, from).ok_or_else(nothing_yet)?;
+        let end = End::new(streams, self.ended - self.started);
+        let saved = write_replay(streams, path, &end, clip)?;
+        // Among other files it belongs where it ended, not where it was saved.
+        let ended = SystemTime::now() - self.ended.elapsed();
+        let file = File::options().write(true).open(path);
+        let _ = file.and_then(|file| file.set_modified(ended));
+        Ok(saved)
+    }
+
+    /// A moment in the time base of the video, or the beginning.
+    fn ticks(&self, moment: Option<Instant>) -> i64 {
+        let time = moment.map(|moment| moment.saturating_duration_since(self.started));
+        self.buffer.streams()[0].ticks(time.unwrap_or_default())
+    }
+}
+
 pub(crate) fn gone() -> Error {
     Error::Unsupported("the recorder has stopped".into())
 }
@@ -82,12 +140,13 @@ pub(crate) struct Trouble {
     pub replay: AtomicBool,
 }
 
-/// What is left to tell when the session ends.
-#[derive(Default)]
+/// What is left when the session ends.
 pub(crate) struct Ending {
     /// The recording that was still running.
     pub recording: Option<Result<SavedFile>>,
     pub replay_error: Option<Error>,
+    /// The last minutes, if it was to keep them.
+    pub replay: Option<ReplayBuffer>,
 }
 
 /// A file under construction. It begins with a keyframe, which becomes time zero.
@@ -230,6 +289,7 @@ struct Replay {
     path: PathBuf,
     end: End,
     from: i64,
+    since: i64,
     reply: Sender<Result<SavedFile>>,
 }
 
@@ -271,9 +331,12 @@ impl Output {
                     let _ = reply.send(self.start_recording(&path));
                 }
                 Ok(Message::StopRecording { until, reply }) => self.stop_recording(until, reply),
-                Ok(Message::SaveReplay { path, until, reply }) => {
-                    self.save_replay(path, until, reply)
-                }
+                Ok(Message::SaveReplay {
+                    path,
+                    since,
+                    until,
+                    reply,
+                }) => self.save_replay(path, since, until, reply),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -290,7 +353,8 @@ impl Output {
         }
         Ending {
             recording: self.recordings.pop().map(Recording::finish),
-            replay_error: self.buffer.error,
+            replay_error: self.buffer.error.take(),
+            replay: self.replay.is_some().then_some(self.buffer),
         }
     }
 
@@ -337,7 +401,13 @@ impl Output {
         }
     }
 
-    fn save_replay(&mut self, path: PathBuf, until: Duration, reply: Sender<Result<SavedFile>>) {
+    fn save_replay(
+        &mut self,
+        path: PathBuf,
+        since: Duration,
+        until: Duration,
+        reply: Sender<Result<SavedFile>>,
+    ) {
         let Some(replay) = &self.replay else {
             let _ = reply.send(Err(Error::Unsupported("replays are turned off".into())));
             return;
@@ -347,6 +417,7 @@ impl Output {
             path,
             end: End::new(streams, until),
             from: streams[0].ticks(until) - streams[0].ticks(replay.length),
+            since: streams[0].ticks(since),
             reply,
         });
     }
@@ -368,12 +439,12 @@ impl Output {
             .extract_if(.., |replay| all || replay.end.reached(&self.progress))
         {
             let streams = Arc::clone(self.buffer.streams());
-            let clip = self.buffer.clip(replay.from);
+            let clip = self.buffer.clip(replay.from, replay.since);
             let reply = replay.reply.clone();
             let thread = thread::Builder::new().name("replay".into()).spawn(move || {
                 let result = clip
                     .ok_or_else(nothing_yet)
-                    .and_then(|clip| write_replay(&streams, &replay, clip));
+                    .and_then(|clip| write_replay(&streams, &replay.path, &replay.end, clip));
                 let _ = replay.reply.send(result);
             });
             match thread {
@@ -389,7 +460,7 @@ impl Output {
 
 /// Starts a recording with the current keyframe, so that it holds the moment it was asked for.
 fn begin(recording: &mut Recording, buffer: &ReplayBuffer) {
-    let Some(clip) = buffer.clip(i64::MAX) else {
+    let Some(clip) = buffer.clip(i64::MAX, 0) else {
         return;
     };
     recording.writer.begin(clip.start);
@@ -402,12 +473,12 @@ fn begin(recording: &mut Recording, buffer: &ReplayBuffer) {
     }
 }
 
-fn write_replay(streams: &Arc<[Stream]>, replay: &Replay, clip: Clip) -> Result<SavedFile> {
-    let mut writer = Writer::new(streams, &replay.path)?;
+fn write_replay(streams: &Arc<[Stream]>, path: &Path, end: &End, clip: Clip) -> Result<SavedFile> {
+    let mut writer = Writer::new(streams, path)?;
     writer.begin(clip.start);
     let written = clip.segments.into_iter().try_for_each(|segment| {
         segment.read(|stream, packet| {
-            if writer.wants(stream, &packet, &replay.end) {
+            if writer.wants(stream, &packet, end) {
                 writer.write(stream, packet)?;
             }
             Ok(())
@@ -422,14 +493,14 @@ fn write_replay(streams: &Arc<[Stream]>, replay: &Replay, clip: Clip) -> Result<
     };
     if result.is_err() {
         // Half a replay is of no use, and on a full disk it is in the way.
-        let _ = fs::remove_file(&replay.path);
+        let _ = fs::remove_file(path);
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::{self, SyncSender, sync_channel};
+    use std::sync::mpsc::{SyncSender, sync_channel};
     use std::{env, process, ptr};
 
     use limerecord_ffmpeg_sys as ff;
@@ -527,10 +598,19 @@ mod tests {
         }
 
         fn save_replay(&self, path: &Path) -> Saving {
+            self.save_replay_since(path, 0)
+        }
+
+        /// Leaves out what came before picture `since`.
+        fn save_replay_since(&self, path: &Path, since: i64) -> Saving {
             let (reply, result) = mpsc::channel();
-            let (path, until) = (path.into(), self.time());
             self.messages
-                .send(Message::SaveReplay { path, until, reply })
+                .send(Message::SaveReplay {
+                    path: path.into(),
+                    since: Duration::from_millis((since * 1000 / FPS) as u64),
+                    until: self.time(),
+                    reply,
+                })
                 .unwrap();
             Saving(result)
         }
@@ -654,6 +734,30 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_leaves_out_what_came_before_the_game() {
+        let folder = Folder::new("since");
+        let mut session = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(10),
+            directory: folder.0.join("unused"),
+        }));
+        session.play(13);
+        let (asked, last) = (session.shown, session.shown / KEYFRAMES * KEYFRAMES);
+        // From the next keyframe on, or from the last one if none has come since. A moment from
+        // before the replay changes nothing.
+        let cases = [(75, 84), (last + 1, last), (3, asked - 10 * FPS)];
+        let saving = cases.map(|(since, from)| {
+            let path = folder.0.join(format!("{since}.mkv"));
+            (session.save_replay_since(&path, since), path, from)
+        });
+        session.play(16);
+        for (saving, path, from) in saving {
+            saving.wait().unwrap();
+            assert_clip(&path, from, asked);
+        }
+        session.finish();
+    }
+
+    #[test]
     fn a_long_replay_comes_from_the_disk_and_leaves_nothing_there() {
         let folder = Folder::new("disk");
         let directory = folder.0.join("buffer");
@@ -672,6 +776,40 @@ mod tests {
         assert!((64..=68).contains(&files()), "{} files", files());
         assert!(session.finish().replay_error.is_none());
         assert_eq!(files(), 0);
+    }
+
+    #[test]
+    fn what_a_session_leaves_can_be_saved_while_the_next_one_runs() {
+        let folder = Folder::new("rest");
+        let directory = folder.0.join("buffer");
+        let config = ReplayConfig {
+            length: Duration::from_secs(130),
+            directory: directory.clone(),
+        };
+        let mut session = Session::new(Some(config.clone()));
+        session.play(21);
+        // The encoder here still has the last pictures.
+        let started = Instant::now();
+        let at = |seconds| started + Duration::from_secs(seconds);
+        let mut rest = Rest::new(session.finish().replay.unwrap(), started, at(20));
+
+        let mut next = Session::new(Some(config));
+        next.play(10);
+        assert_eq!(rest.trim(None), Duration::from_secs(20));
+        assert_eq!(rest.trim(Some(at(5))), Duration::from_secs(15));
+        let path = folder.0.join("a.mp4");
+        rest.save(&path, Some(at(5))).unwrap().wait().unwrap();
+        assert_clip(&path, 63, 200);
+        assert!(next.finish().replay_error.is_none());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        let nothing = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(5),
+            directory,
+        }));
+        let mut rest = Rest::new(nothing.finish().replay.unwrap(), started, at(20));
+        assert_eq!(rest.trim(None), Duration::ZERO);
+        assert!(Session::new(None).finish().replay.is_none());
     }
 
     #[test]

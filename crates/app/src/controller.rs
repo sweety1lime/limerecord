@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
+use limerecord_common::game::{Detector, Game, folder_name};
 use limerecord_common::paths::{self, Paths};
 use limerecord_common::settings::{Audio, Replay, Settings, Video};
 use limerecord_engine::audio::tracks::{AudioConfig, CurrentGame};
 use limerecord_engine::d3d::{displays, graphics_cards};
 use limerecord_engine::encode::EncoderChoice;
-use limerecord_engine::output::{SavedFile, Saving};
+use limerecord_engine::output::{Rest, SavedFile, Saving};
 use limerecord_engine::recorder::{Recorder, RecorderConfig};
 use limerecord_engine::replay::ReplayConfig;
 use limerecord_engine::{Error, Result};
@@ -19,7 +20,6 @@ use limerecord_engine::{Error, Result};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
-use crate::game::{Detector, folder_name};
 use crate::sound::{self, Signal};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -31,6 +31,10 @@ const RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
 /// A session of this length works. An encoder may open and still fail at its first frame.
 const PROOF: Duration = Duration::from_secs(10);
+/// How long the monitor has to show another size before the session adapts to it.
+const SETTLED: Duration = Duration::from_secs(2);
+/// Less than this from an earlier session is not worth a file of its own.
+const WORTH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -42,7 +46,13 @@ pub enum Command {
 
 pub enum Event {
     Status(Status),
+    /// Something has gone wrong.
     Notice {
+        title: String,
+        text: String,
+    },
+    /// Something is good to know.
+    Hint {
         title: String,
         text: String,
     },
@@ -80,6 +90,46 @@ struct Session {
     cut: bool,
 }
 
+/// What a session that has ended still has of the last minutes.
+struct Earlier {
+    rest: Rest,
+    /// Of its file, after the time it ended.
+    name: String,
+}
+
+/// Notices that a game has switched the monitor to a size of its own. The video keeps the size it
+/// began with, and the game lies between black bars until the session begins anew.
+#[derive(Default)]
+struct Fit {
+    /// How long the size has been another one while it mattered.
+    other: Duration,
+    /// How long ago this session has seen a game.
+    game_ago: Option<Duration>,
+}
+
+impl Fit {
+    /// Belongs to every look at the window in front. `game` tells whether that is the game, if one
+    /// runs, and `kept` is the length of the replay. The answer is whether to begin anew.
+    fn look(&mut self, fits: bool, game: Option<bool>, kept: Duration) -> bool {
+        self.game_ago = match game {
+            Some(true) => Some(Duration::ZERO),
+            Some(false) => self.game_ago,
+            None => self.game_ago.map(|time| time + LOOK),
+        };
+        let matters = match game {
+            Some(in_front) => in_front,
+            // What is left of a game that has ended stays in one piece until it is outdated.
+            None => self.game_ago.is_none_or(|time| time >= kept),
+        };
+        if fits || !matters {
+            self.other = Duration::ZERO;
+            return false;
+        }
+        self.other += LOOK;
+        self.other >= SETTLED
+    }
+}
+
 pub struct Controller<E: Fn(Event)> {
     paths: Paths,
     settings: Settings,
@@ -90,14 +140,18 @@ pub struct Controller<E: Fn(Event)> {
     session: Option<Session>,
     recording: bool,
     saving: Vec<Saving>,
+    /// The oldest first.
+    earlier: Vec<Earlier>,
     /// When to try again, after a failure, and how long to wait after the next one.
     retry: Option<Instant>,
     wait: Duration,
     /// The latest failure, so that it is told once and not at every attempt.
     failure: Option<String>,
     looked: Option<Instant>,
-    /// Name of the game being played.
-    title: Option<String>,
+    playing: Option<Game>,
+    /// When each game was in front for the first time. Its replays begin there.
+    seen: Vec<(Game, Instant)>,
+    fit: Fit,
     status: Status,
 }
 
@@ -112,11 +166,14 @@ impl<E: Fn(Event)> Controller<E> {
             session: None,
             recording: false,
             saving: Vec::new(),
+            earlier: Vec::new(),
             retry: None,
             wait: RETRY,
             failure: None,
             looked: None,
-            title: None,
+            playing: None,
+            seen: Vec::new(),
+            fit: Fit::default(),
             status: Status::default(),
             paths,
         };
@@ -179,13 +236,8 @@ impl<E: Fn(Event)> Controller<E> {
             if modified(&self.paths.settings) != self.settings_changed {
                 self.read_settings();
             }
-            let game = self.detector.update(&self.settings.games);
-            let title = game.map(|game| game.title.clone());
-            if title != self.title {
-                self.game.set(game.map(|game| game.exe.clone()));
-                self.paths.log(&format!("game: {game:?}"));
-                self.title = title;
-            }
+            self.look_for_game();
+            self.forget_outdated();
         }
         for index in (0..self.saving.len()).rev() {
             if let Some(result) = self.saving[index].poll() {
@@ -203,12 +255,62 @@ impl<E: Fn(Event)> Controller<E> {
                 .is_some_and(|session| session.plan.replay.is_some()),
             minutes: self.settings.replay.minutes,
             recording: self.recording,
-            game: self.title.clone(),
+            game: self.playing.as_ref().map(|game| game.title.clone()),
         };
         if status != self.status {
             (self.events)(Event::Status(status.clone()));
         }
         self.status = status;
+    }
+
+    fn look_for_game(&mut self) {
+        let playing = self.detector.update(&self.settings.games).cloned();
+        if playing != self.playing {
+            self.paths.log(&format!("game: {playing:?}"));
+            self.game.set(playing.as_ref().map(|game| game.exe.clone()));
+            if let Some(game) = &playing
+                && self.seen.iter().all(|(seen, _)| seen != game)
+            {
+                self.seen.push((game.clone(), Instant::now()));
+            }
+            self.playing = playing;
+        }
+        let game = self.playing.as_ref().map(|_| self.detector.is_in_front());
+        let (fits, kept) = (self.fits(), self.settings.replay.length());
+        // A recording is not cut in two either.
+        if self.fit.look(fits, game, kept) && !self.recording && self.saving.is_empty() {
+            self.paths.log("the monitor has another size now");
+            self.end_session();
+        }
+    }
+
+    /// When the game was in front for the first time. The desktop from before is none of its replay.
+    fn game_began(&self) -> Option<Instant> {
+        let playing = self.playing.as_ref()?;
+        let (_, since) = self.seen.iter().find(|(game, _)| game == playing)?;
+        Some(*since)
+    }
+
+    /// Where a replay of this moment begins.
+    fn replay_begins(&self) -> Option<Instant> {
+        // `None` when Windows itself has not been running for so long.
+        let last = Instant::now().checked_sub(self.settings.replay.length());
+        last.max(self.game_began())
+    }
+
+    fn forget_outdated(&mut self) {
+        let since = self.replay_begins();
+        let wanted = self.settings.replay.enabled;
+        self.earlier
+            .retain_mut(|earlier| wanted && earlier.rest.trim(since) >= WORTH);
+    }
+
+    /// Whether the monitor still has the size of the video.
+    fn fits(&self) -> bool {
+        self.session.as_ref().is_none_or(|session| {
+            let recorder = &session.recorder;
+            recorder.monitor_size() == (recorder.width, recorder.height)
+        })
     }
 
     fn read_settings(&mut self) {
@@ -300,6 +402,7 @@ impl<E: Fn(Event)> Controller<E> {
                     begun,
                     cut: false,
                 });
+                self.fit = Fit::default();
                 self.retry = None;
                 true
             }
@@ -347,10 +450,15 @@ impl<E: Fn(Event)> Controller<E> {
             return;
         };
         let was_recording = std::mem::take(&mut self.recording);
-        let result = session.recorder.finish();
+        let (result, rest) = session.recorder.finish();
         for saving in std::mem::take(&mut self.saving) {
             self.report(saving.wait());
         }
+        // Whatever ended the session, its last minutes can still be asked for.
+        self.earlier.extend(rest.map(|rest| Earlier {
+            rest,
+            name: replay_name(),
+        }));
         match result {
             Ok(end) => {
                 let capture = &end.capture;
@@ -380,21 +488,39 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     fn save_replay(&mut self) {
-        let Some(session) = self.session.as_ref().filter(|s| s.plan.replay.is_some()) else {
+        let since = self.replay_begins();
+        let mut parts = Vec::new();
+        for Earlier { mut rest, name } in std::mem::take(&mut self.earlier) {
+            if rest.trim(since) >= WORTH {
+                parts.push(self.file(&name).and_then(|path| rest.save(&path, since)));
+            }
+        }
+        if let Some(session) = self.session.as_ref().filter(|s| s.plan.replay.is_some()) {
+            let path = self.file(&replay_name());
+            parts
+                .push(path.and_then(|path| session.recorder.save_replay(&path, self.game_began())));
+        }
+        if parts.is_empty() {
             let text = match &self.failure {
                 _ if !self.settings.replay.enabled => "Откат сейчас выключен.",
                 Some(failure) => failure,
                 None => "Экран ещё не записывается.",
             };
             self.notice("Откат не сохранён", text);
-            return;
-        };
-        let saving = self
-            .file("Откат")
-            .and_then(|path| session.recorder.save_replay(&path));
-        match saving {
-            Ok(saving) => self.saving.push(saving),
-            Err(e) => self.notice("Откат не сохранён", &e.to_string()),
+        }
+        if parts.len() > 1 {
+            (self.events)(Event::Hint {
+                title: "Откат сохраняется по частям".into(),
+                text: "Посреди него запись началась заново: сменилось разрешение экрана или \
+                       настройки. Начало лежит отдельным клипом."
+                    .into(),
+            });
+        }
+        for part in parts {
+            match part {
+                Ok(saving) => self.saving.push(saving),
+                Err(e) => self.notice("Откат не сохранён", &e.to_string()),
+            }
         }
     }
 
@@ -411,6 +537,10 @@ impl<E: Fn(Event)> Controller<E> {
             self.signal(Signal::RecordingStopped);
             return;
         }
+        // The video keeps the size it begins with.
+        if self.detector.is_in_front() && !self.fits() {
+            self.end_session();
+        }
         if self.session.is_none() && !self.start_session(self.plan()) {
             return;
         }
@@ -418,7 +548,7 @@ impl<E: Fn(Event)> Controller<E> {
             return;
         };
         let started = self
-            .file("Запись")
+            .file(&format!("Запись {}", paths::time_name()))
             .and_then(|path| session.recorder.start_recording(&path));
         match started {
             Ok(()) => {
@@ -438,14 +568,14 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     /// A new file in the folder of the game.
-    fn file(&self, kind: &str) -> Result<PathBuf> {
-        let folder = paths::clips(&self.settings).join(match &self.title {
-            Some(title) => folder_name(title),
+    fn file(&self, name: &str) -> Result<PathBuf> {
+        let folder = paths::clips(&self.settings).join(match &self.playing {
+            Some(game) => folder_name(&game.title),
             None => "Рабочий стол".into(),
         });
         fs::create_dir_all(&folder)?;
         let extension = self.settings.files.format.extension();
-        Ok(paths::new_file(&folder, kind, extension))
+        Ok(paths::new_file(&folder, name, extension))
     }
 
     fn report(&self, result: Result<SavedFile>) {
@@ -498,6 +628,10 @@ impl<E: Fn(Event)> Controller<E> {
     }
 }
 
+fn replay_name() -> String {
+    format!("Откат {}", paths::time_name())
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -505,6 +639,38 @@ fn modified(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lets that many seconds pass and tells whether the session began anew at the last one.
+    fn pass(fit: &mut Fit, seconds: u64, fits: bool, game: Option<bool>) -> bool {
+        let kept = Duration::from_secs(300);
+        let answers: Vec<_> = (0..seconds).map(|_| fit.look(fits, game, kept)).collect();
+        let (last, others) = answers.split_last().unwrap();
+        assert!(!others.contains(&true), "{answers:?}");
+        *last
+    }
+
+    #[test]
+    fn the_video_takes_the_size_of_the_game() {
+        let mut fit = Fit::default();
+        assert!(!pass(&mut fit, 1000, true, None));
+        assert!(!pass(&mut fit, 600, true, Some(true)));
+        // Sizes that come and go while the monitor switches do not count.
+        assert!(!pass(&mut fit, 1, false, Some(true)));
+        assert!(!pass(&mut fit, 1, true, Some(true)));
+        assert!(pass(&mut fit, 2, false, Some(true)));
+    }
+
+    #[test]
+    fn the_desktop_around_a_game_does_not_break_up_its_replay() {
+        let mut fit = Fit::default();
+        assert!(!pass(&mut fit, 600, true, Some(true)));
+        // Switched to another window, then back.
+        assert!(!pass(&mut fit, 5000, false, Some(false)));
+        assert!(!pass(&mut fit, 10, true, Some(true)));
+        // Ended: the last minutes stay until the desktop has replaced them.
+        assert!(!pass(&mut fit, 300, false, None));
+        assert!(pass(&mut fit, 1, false, None));
+    }
 
     #[test]
     fn settings_and_engine_know_the_same_voice_chats() {

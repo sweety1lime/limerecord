@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use limerecord_common::paths::{self, Paths};
 use limerecord_common::recorder::{
-    Action, CLASS, RECORDER, State, WINDOW, WM_ACTION, WM_AGAIN, WM_STATE,
+    self, Action, CLASS, RECORDER, State, WINDOW, WM_ACTION, WM_AGAIN, WM_STATE,
 };
 use limerecord_common::settings::{Hotkeys, Settings};
 use limerecord_common::{autostart, hotkey};
@@ -16,8 +16,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -96,7 +97,7 @@ pub fn create(paths: Paths, commands: Sender<Command>, events: Receiver<Event>) 
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
-            CLASS,
+            PCWSTR::null(),
             WS_OVERLAPPED,
             0,
             0,
@@ -176,10 +177,12 @@ impl Tray {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Status(status) => {
+                    recorder::tell_game(self.window, status.game.as_deref());
                     self.status = status;
                     self.refresh();
                 }
                 Event::Notice { title, text } => self.notice(NIIF_WARNING, &title, &text),
+                Event::Hint { title, text } => self.notice(NIIF_INFO | NIIF_NOSOUND, &title, &text),
                 Event::Welcome => {
                     let keys = &self.settings.hotkeys;
                     let text = format!(

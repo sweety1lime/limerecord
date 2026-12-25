@@ -28,6 +28,7 @@ pub struct Duplication {
     has_image: bool,
     retry_at: Instant,
     pointer: Pointer,
+    /// Size of the monitor, which a game can change.
     pub width: u32,
     pub height: u32,
 }
@@ -137,6 +138,8 @@ impl Duplication {
         unsafe { self.device.GetDeviceRemovedReason()? };
         match unsafe { self.output.DuplicateOutput(&self.device) } {
             Ok(active) => {
+                let mode = unsafe { active.GetDesc() }.ModeDesc;
+                (self.width, self.height) = (mode.Width, mode.Height);
                 self.active = Some(active);
                 self.has_image = false;
                 Ok(true)

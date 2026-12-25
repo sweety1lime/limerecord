@@ -10,7 +10,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use crate::encode::{
     EncoderChoice, EncoderConfig, EncoderFrame, FramePool, VideoEncoder, default_encoders,
 };
 use crate::mux::Stream;
-use crate::output::{self, Ending, Message, Output, SavedFile, Saving, Trouble};
+use crate::output::{self, Ending, Message, Output, Rest, SavedFile, Saving, Trouble};
 use crate::pacing::FrameClock;
 use crate::priority::RealtimeThread;
 use crate::replay::ReplayConfig;
@@ -55,6 +55,8 @@ pub struct Recorder {
     threads: Option<Threads>,
     messages: Option<SyncSender<Message>>,
     trouble: Arc<Trouble>,
+    /// See [`pack`].
+    monitor: Arc<AtomicU64>,
     /// When capturing began.
     pub started: Instant,
     pub encoder: EncoderChoice,
@@ -107,8 +109,8 @@ impl Recorder {
         let gpu = Gpu::new(&config.display.adapter)?;
         let gpu_priority = gpu.raise_priority();
         let duplication = Duplication::new(&config.display, &gpu.device)?;
-        // NV12 stores colour once per 2x2 block, so the video needs even sides.
-        let (width, height) = (duplication.width & !1, duplication.height & !1);
+        let (width, height) = even(duplication.width, duplication.height);
+        let monitor = Arc::new(AtomicU64::new(pack(width, height)));
         let converter = Converter::new(&gpu.device, width, height)?;
         let pool = FramePool::new(&gpu.device, width, height)?;
 
@@ -162,6 +164,7 @@ impl Recorder {
             clock: FrameClock::new(config.fps, start)?,
             fps: config.fps,
             stop: Arc::clone(&stop),
+            monitor: Arc::clone(&monitor),
             frames: frames_in,
         };
         Ok(Self {
@@ -176,6 +179,7 @@ impl Recorder {
             }),
             messages: Some(packets_in),
             trouble,
+            monitor,
             started: start,
             encoder,
             width,
@@ -189,6 +193,13 @@ impl Recorder {
         self.threads
             .as_ref()
             .is_some_and(|t| !t.capture.is_finished())
+    }
+
+    /// Size of the monitor now, comparable to that of the video. When a game has changed it, the
+    /// picture lies between black bars.
+    pub fn monitor_size(&self) -> (u32, u32) {
+        let size = self.monitor.load(Ordering::Relaxed);
+        ((size >> 32) as u32, size as u32)
     }
 
     /// Whether the current recording has broken off, for example because the disk is full. The
@@ -226,11 +237,14 @@ impl Recorder {
     }
 
     /// Writes the last minutes up to this moment to a file, in the background. The replay begins
-    /// with a keyframe and can be up to two seconds longer than configured.
-    pub fn save_replay(&self, path: &Path) -> Result<Saving> {
+    /// with a keyframe and can be up to two seconds longer than configured. What came before
+    /// `since` is left out, and so are up to two seconds after it.
+    pub fn save_replay(&self, path: &Path, since: Option<Instant>) -> Result<Saving> {
         let (reply, result) = mpsc::channel();
+        let since = since.map(|since| since.saturating_duration_since(self.started));
         self.send(Message::SaveReplay {
             path: path.into(),
+            since: since.unwrap_or_default(),
             until: self.started.elapsed(),
             reply,
         })?;
@@ -244,13 +258,15 @@ impl Recorder {
             .ok_or_else(output::gone)
     }
 
-    /// Stops and completes all files. After an error they still hold everything up to it.
-    pub fn finish(mut self) -> Result<Session> {
+    /// Stops and completes all files. After an error they still hold everything up to it, and so
+    /// does what is left of the replay.
+    pub fn finish(mut self) -> (Result<Session>, Option<Rest>) {
         self.end().expect("finish() runs once")
     }
 
-    fn end(&mut self) -> Option<Result<Session>> {
+    fn end(&mut self) -> Option<(Result<Session>, Option<Rest>)> {
         let threads = self.threads.take()?;
+        let ended = Instant::now();
         self.stop.store(true, Ordering::Relaxed);
         self.messages = None;
         // Each thread ends when the one before it hangs up. When one fails, its neighbours stop
@@ -261,14 +277,18 @@ impl Recorder {
             .audio
             .map(|audio| audio.join().expect("the audio thread panicked"));
         let ending = threads.output.join().expect("the output thread panicked");
-        Some(encoder.and_then(|()| {
+        let rest = ending
+            .replay
+            .map(|buffer| Rest::new(buffer, self.started, ended));
+        let session = encoder.and_then(|()| {
             Ok(Session {
                 capture: capture?,
                 audio: audio.transpose()?,
                 recording: ending.recording,
                 replay_error: ending.replay_error,
             })
-        }))
+        });
+        Some((session, rest))
     }
 }
 
@@ -311,6 +331,16 @@ fn open_encoder(
     Err(failure.unwrap_or_else(|| Error::Unsupported(format!("no encoder is known for {adapter}"))))
 }
 
+/// NV12 stores colour once per 2x2 block, so the video needs even sides.
+fn even(width: u32, height: u32) -> (u32, u32) {
+    (width & !1, height & !1)
+}
+
+/// Both sides in one number, which another thread can read at once.
+fn pack(width: u32, height: u32) -> u64 {
+    (width as u64) << 32 | height as u64
+}
+
 struct Capture {
     gpu: Gpu,
     duplication: Duplication,
@@ -319,6 +349,7 @@ struct Capture {
     clock: FrameClock,
     fps: u32,
     stop: Arc<AtomicBool>,
+    monitor: Arc<AtomicU64>,
     frames: SyncSender<(EncoderFrame, i64)>,
 }
 
@@ -352,6 +383,8 @@ impl Capture {
                 Frame::Unchanged => stats.unchanged += 1,
                 Frame::Unavailable => stats.unavailable += 1,
             }
+            let (width, height) = even(self.duplication.width, self.duplication.height);
+            self.monitor.store(pack(width, height), Ordering::Relaxed);
 
             // Slots that ran out meanwhile hold the same picture, which keeps the frame rate
             // constant. A long standstill, such as the computer sleeping, stays a gap.

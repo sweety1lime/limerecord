@@ -1,8 +1,9 @@
 // The settings. They are written when the user says so and not at every change, because most of
-// them begin the replay anew, and the last minutes would be gone.
+// them begin the replay anew.
 
 import { $, ask, attempt, el, invoke, note } from "./common.js";
 import { readMinutes } from "./main.js";
+import { programs } from "./programs.js";
 
 const KEYS = { ControlLeft: 1, ControlRight: 1, ShiftLeft: 1, ShiftRight: 1, AltLeft: 1, AltRight: 1, MetaLeft: 1, MetaRight: 1 };
 
@@ -27,22 +28,19 @@ export function open(place) {
 
 function build(root, page, reload) {
   const { settings, monitors, encoders } = page;
+  // Their order means nothing, but it would look like a change.
+  for (const names of Object.values(settings.games)) names.sort();
   const saved = JSON.stringify([settings, page.autostart]);
   const now = structuredClone(settings);
   let autostart = page.autostart;
 
   const save = el("button", { type: "button", className: "main", textContent: "Сохранить настройки" });
   const cancel = el("button", { type: "button", textContent: "Вернуть как было", onclick: reload });
-  const warning = el("span");
-  const bar = el("div", { className: "savebar", hidden: true }, warning, save, cancel);
+  const bar = el("div", { className: "savebar", hidden: true }, save, cancel);
   const isChanged = () => JSON.stringify([now, autostart]) !== saved;
 
   function changed() {
     bar.hidden = !isChanged();
-    const parts = (all) => JSON.stringify([all.replay, all.video, all.audio]);
-    warning.textContent = parts(now) !== parts(settings) && settings.replay.enabled
-      ? "Откат начнётся заново: сохрани нужное до этого."
-      : "";
   }
 
   save.onclick = () => attempt(async () => {
@@ -119,6 +117,9 @@ function build(root, page, reload) {
     section("Откат",
       check("Держать откат наготове", "Последние минуты можно сохранить в любой момент.", now.replay.enabled, (on) => (now.replay.enabled = on)),
       choice("Длина", "До 2 минут хранится в памяти, дольше на диске: 20 минут занимают до 7,5 ГБ.", minutes, now.replay.minutes, (value) => (now.replay.minutes = value))),
+    section("Куда сохранять",
+      field("Папка для откатов и записей", "Внутри у каждой игры своя папка. Клипы из прежней папки остаются в ней.", el("div", { className: "row" }, folder, pick)),
+      choice("Тип файла", "MP4 открывается везде. Запись в MKV уцелеет, даже если компьютер выключится посреди неё.", [["mp4", "MP4"], ["mkv", "MKV"]], now.files.format, (value) => (now.files.format = value))),
     section("Клавиши", hotkey("Сохранить откат", "save_replay"), hotkey("Начать и остановить запись", "record")),
     section("Видео",
       choice("Кадров в секунду", null, [30, 60, 120, 144].map((value) => [value, String(value)]), now.video.fps, (value) => (now.video.fps = value)),
@@ -128,12 +129,9 @@ function build(root, page, reload) {
       check("Записывать микрофон", "Он идёт на отдельную дорожку, при отправке его можно убрать.", now.audio.microphone, (on) => (now.audio.microphone = on)),
       names("Программы для голосового чата", "По одной на строке. Их звук идёт на свою дорожку.", now.audio.voice, (list) => (now.audio.voice = list)),
       check("Сигнал о сохранении", "В запись он не попадает.", now.sounds.enabled, (on) => (now.sounds.enabled = on))),
-    section("Файлы",
-      field("Папка для клипов", "Внутри у каждой игры своя папка.", el("div", { className: "row" }, folder, pick)),
-      choice("Тип файла", "MP4 открывается везде. Запись в MKV уцелеет, даже если компьютер выключится посреди неё.", [["mp4", "MP4"], ["mkv", "MKV"]], now.files.format, (value) => (now.files.format = value))),
     section("Игры",
-      names("Считать игрой", "Если игра не определилась сама: имя её файла, например game.exe. По одному на строке.", now.games.include, (list) => (now.games.include = list)),
-      names("Не считать игрой", "Если за игру принимается что-то другое.", now.games.exclude, (list) => (now.games.exclude = list))),
+      el("p", { textContent: "Откат начинается с игры, у неё своя звуковая дорожка и своя папка. Игры на весь экран и игры из Steam, Epic Games и других магазинов отмечаются сами." }),
+      programs(now.games, settings.games, !!page.error, changed)),
     section("Windows",
       check("Запускать вместе с Windows", "Программа появится у часов без окна.", autostart, (on) => (autostart = on)),
       el("div", {}, fileButton())),

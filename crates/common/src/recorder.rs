@@ -3,9 +3,10 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP,
+    FindWindowW, GetWindowTextW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    SetWindowTextW, WM_APP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// File names of the two programs, which lie in one folder.
 pub const RECORDER: &str = "limerecord.exe";
@@ -13,6 +14,9 @@ pub const WINDOW: &str = "limerecord-window.exe";
 
 /// Class of the recorder's window.
 pub const CLASS: PCWSTR = w!("LimeRecord");
+/// The title of that window tells the game after this. With the name of the game alone it could be
+/// taken for the window of the game.
+const GAME: &str = "LimeRecord: ";
 /// The program was started a second time.
 pub const WM_AGAIN: u32 = WM_APP + 3;
 /// Carries an [`Action`].
@@ -79,6 +83,20 @@ pub fn state() -> State {
         unsafe { SendMessageTimeoutW(window, WM_STATE, none, long, SMTO_ABORTIFHUNG, 500, answer) };
     }
     State::from_number(answer)
+}
+
+/// Lets others know which game the recorder has recognised. `window` is its own.
+pub fn tell_game(window: HWND, game: Option<&str>) {
+    let title = game.map(|game| format!("{GAME}{game}"));
+    let _ = unsafe { SetWindowTextW(window, &HSTRING::from(title.unwrap_or_default())) };
+}
+
+/// The game the recorder has recognised.
+pub fn game() -> Option<String> {
+    let mut title = [0u16; 256];
+    let length = unsafe { GetWindowTextW(find()?, &mut title) };
+    let title = String::from_utf16_lossy(&title[..length as usize]);
+    title.strip_prefix(GAME).map(String::from)
 }
 
 fn post(message: u32, value: usize) -> bool {

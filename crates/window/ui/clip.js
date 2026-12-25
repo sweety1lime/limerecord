@@ -145,7 +145,7 @@ function build(root, screen, words, clip, details, back) {
       if (mine !== planned || exporting) return;
       plan.className = "facts";
       plan.textContent = bits
-        ? `Получится ${height}p, ${Math.round(fps)} кадров в секунду, до ${size(((bits + sound) * (part.to - part.from)) / 8)}.`
+        ? `Получится ${height}p, ${Math.round(fps)} кадров в секунду, примерно ${size(((bits + sound) * (part.to - part.from)) / 8)}.`
         : "Качество останется как в записи. Начало может сдвинуться до 2 секунд раньше: видео режется только по ключевым кадрам.";
       send.disabled = false;
     } catch (error) {

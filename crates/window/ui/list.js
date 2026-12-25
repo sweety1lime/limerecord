@@ -1,6 +1,6 @@
 // All clips, the newest one large: after saving a replay it is the one people come for.
 
-import { $, attempt, clock, day, el, hour, info, invoke, picture, size, title } from "./common.js";
+import { $, attempt, clock, day, el, hour, info, invoke, note, picture, size, title } from "./common.js";
 
 const PAGE = 60;
 let chosen = "";
@@ -31,7 +31,7 @@ export function open(place, openClip) {
 
   async function draw(clips) {
     if (!clips.length) {
-      root.replaceChildren(await empty());
+      root.replaceChildren(await empty(change));
       return;
     }
     const games = [...new Set(clips.map((clip) => clip.game))].sort();
@@ -47,13 +47,19 @@ export function open(place, openClip) {
     }
   }
 
+  const change = () => attempt(async () => {
+    if (!(await changeFolder())) return;
+    known = null;
+    await load();
+  });
+
   function bar(games, clips) {
     const folder = el("button", {
       textContent: "Открыть папку",
       onclick: () => attempt(() => invoke("clips_open")),
     });
-    const heading = el("h2", { textContent: "Все клипы" });
-    if (games.length < 2) return el("div", { className: "bar" }, heading, folder);
+    const parts = [el("h2", { textContent: "Все клипы" }), folder, el("button", { textContent: "Сменить папку", onclick: change })];
+    if (games.length < 2) return el("div", { className: "bar" }, parts);
     const options = [["", "все"], ...games.filter(Boolean).map((game) => [game, game])];
     const select = el("select", {}, options.map(([value, text]) => el("option", { value, textContent: text })));
     select.value = chosen;
@@ -62,7 +68,7 @@ export function open(place, openClip) {
       shown = PAGE;
       draw(clips).then(() => $("select", root)?.focus());
     };
-    return el("div", { className: "bar" }, heading, folder, el("label", {}, "Игра", select));
+    return el("div", { className: "bar" }, parts, el("label", {}, "Игра", select));
   }
 
   function days(clips) {
@@ -130,12 +136,25 @@ function message(heading, text, ...more) {
   return el("div", { className: "empty" }, el("h1", { textContent: heading }), el("p", {}, text), ...more);
 }
 
-async function empty() {
+/** Lets the user choose where clips go from now on. */
+async function changeFolder() {
+  const folder = await invoke("settings_folder");
+  if (!folder) return false;
+  const { settings, autostart } = await invoke("settings_read");
+  settings.files.folder = folder;
+  await invoke("settings_save", { settings, autostart });
+  note(`Новые откаты и записи пойдут в папку ${folder}. Прежние остались на старом месте.`);
+  return true;
+}
+
+async function empty(change) {
   const page = await invoke("settings_read").catch(() => null);
   const keys = page?.settings.hotkeys;
   if (!keys) return message("Клипов пока нет", "Они появятся здесь, когда ты сохранишь откат.");
   return el("div", { className: "empty" },
     el("h1", { textContent: "Клипов пока нет" }),
     el("p", {}, "Нажми ", el("kbd", { textContent: keys.save_replay }), " в игре, и последние минуты окажутся здесь. ",
-      el("kbd", { textContent: keys.record }), " начинает и останавливает обычную запись."));
+      el("kbd", { textContent: keys.record }), " начинает и останавливает обычную запись."),
+    el("p", { textContent: `Всё сохраняется в папку ${page.settings.files.folder || page.usual_folder}.` }),
+    el("button", { textContent: "Выбрать другую папку", onclick: change }));
 }

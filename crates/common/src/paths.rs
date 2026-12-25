@@ -111,7 +111,7 @@ fn videos() -> Option<PathBuf> {
 }
 
 /// The local time in a form that suits file names.
-fn time_name() -> String {
+pub fn time_name() -> String {
     let SYSTEMTIME {
         wYear: year,
         wMonth: month,
@@ -124,13 +124,12 @@ fn time_name() -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}")
 }
 
-/// A name that is still free, such as `Откат 2026-12-24 15-30-12.mp4`.
-pub fn new_file(folder: &Path, kind: &str, extension: &str) -> PathBuf {
-    let time = time_name();
+/// A path that is still free, such as `Откат 2026-12-24 15-30-12.mp4`.
+pub fn new_file(folder: &Path, name: &str, extension: &str) -> PathBuf {
     (1..)
         .map(|number| match number {
-            1 => folder.join(format!("{kind} {time}.{extension}")),
-            _ => folder.join(format!("{kind} {time} ({number}).{extension}")),
+            1 => folder.join(format!("{name}.{extension}")),
+            _ => folder.join(format!("{name} ({number}).{extension}")),
         })
         .find(|path| !path.exists())
         .expect("one of the names is free")

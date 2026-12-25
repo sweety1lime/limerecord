@@ -12,6 +12,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
@@ -115,8 +116,6 @@ pub(crate) struct ReplayBuffer {
     length: i64,
     /// Where to write segments; `None` keeps them in memory.
     directory: Option<PathBuf>,
-    /// Numbers the files.
-    written: u64,
     segments: VecDeque<Arc<Segment>>,
     open: Open,
     /// The first error of the disk.
@@ -137,7 +136,6 @@ impl ReplayBuffer {
             length: config.map_or(0, |config| streams[0].ticks(config.length + MARGIN)),
             streams,
             directory,
-            written: 0,
             segments: VecDeque::new(),
             open: Open::default(),
             error: None,
@@ -170,8 +168,7 @@ impl ReplayBuffer {
         }
         let mut data = None;
         if let Some(directory) = &self.directory {
-            self.written += 1;
-            match write_file(directory, self.written, &open.data) {
+            match write_file(directory, &open.data) {
                 Ok(file) => {
                     data = Some(Data::Disk {
                         file,
@@ -196,18 +193,7 @@ impl ReplayBuffer {
 
     /// Drops what is older than the buffer should reach, now that it has reached `latest`.
     fn trim(&mut self, latest: i64) {
-        // The segment before the one a replay begins with stays too, for its sound.
-        let outdated = |segments: &VecDeque<Arc<Segment>>, open: &Open| {
-            let third = match segments.len() {
-                0 | 1 => return false,
-                2 => open.start,
-                _ => segments[2].start,
-            };
-            third.is_some_and(|start| start <= latest - self.length)
-        };
-        while outdated(&self.segments, &self.open) {
-            self.segments.pop_front();
-        }
+        self.forget(latest - self.length);
         let mut memory: usize = self.segments.iter().map(|s| s.in_memory()).sum();
         while memory > MEMORY_LIMIT {
             let Some(segment) = self.segments.pop_front() else {
@@ -217,9 +203,32 @@ impl ReplayBuffer {
         }
     }
 
+    /// Drops what a replay that begins at `from` can do without.
+    pub fn forget(&mut self, from: i64) {
+        // The segment before the one a replay begins with stays too, for its sound.
+        let outdated = |segments: &VecDeque<Arc<Segment>>, open: &Open| {
+            let third = match segments.len() {
+                0 | 1 => return false,
+                2 => open.start,
+                _ => segments[2].start,
+            };
+            third.is_some_and(|start| start <= from)
+        };
+        while outdated(&self.segments, &self.open) {
+            self.segments.pop_front();
+        }
+    }
+
+    /// Timestamp of the first picture there is.
+    pub fn start(&self) -> Option<i64> {
+        let closed = self.segments.iter().find_map(|segment| segment.start);
+        closed.or(self.open.start)
+    }
+
     /// Everything from the last keyframe at or before `from` on, or from the first one there is.
+    /// Of what came before `since` it holds only what the pictures after it cannot do without.
     /// `None` before the first picture.
-    pub fn clip(&self, from: i64) -> Option<Clip> {
+    pub fn clip(&self, from: i64, since: i64) -> Option<Clip> {
         let open = Arc::new(Segment {
             start: self.open.start,
             entries: self.open.entries.clone(),
@@ -230,6 +239,11 @@ impl ReplayBuffer {
             .iter()
             .rposition(|s| s.start.is_some_and(|start| start <= from))
             .or_else(|| all.iter().position(|s| s.start.is_some()))?;
+        let allowed = all
+            .iter()
+            .position(|s| s.start.is_some_and(|start| start >= since))
+            .unwrap_or(all.len() - 1);
+        let first = first.max(allowed);
         Some(Clip {
             start: all[first].start?,
             segments: all[first.saturating_sub(1)..].to_vec(),
@@ -242,7 +256,10 @@ impl ReplayBuffer {
 }
 
 /// Windows deletes the file as soon as it is closed, even if that is because of a crash.
-fn write_file(directory: &Path, number: u64, data: &[u8]) -> io::Result<File> {
+fn write_file(directory: &Path, data: &[u8]) -> io::Result<File> {
+    // What is left of an earlier session may still lie in the same place.
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let file = OpenOptions::new()
         .read(true)
         .write(true)

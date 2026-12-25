@@ -1,6 +1,10 @@
 //! The settings page.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use limerecord_common::autostart;
+use limerecord_common::game::{self, Program};
 use limerecord_common::paths;
 use limerecord_common::recorder::RECORDER;
 use limerecord_common::settings::Settings;
@@ -85,6 +89,10 @@ pub async fn settings_save(
     autostart: bool,
 ) -> Result<()> {
     let settings: Settings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    let folder = paths::clips(&settings);
+    if folder != app.clips() {
+        try_folder(&folder)?;
+    }
     settings.save(&app.paths.settings)?;
     if autostart != autostart::is_enabled() {
         let program = paths::beside(RECORDER).map_err(|e| e.to_string())?;
@@ -93,14 +101,50 @@ pub async fn settings_save(
     Ok(())
 }
 
+/// Whether clips can be saved there. Better to hear it now than when a replay gets lost.
+fn try_folder(folder: &Path) -> Result<()> {
+    let probe = folder.join("LimeRecord.tmp");
+    fs::create_dir_all(folder)
+        .and_then(|()| fs::write(&probe, ""))
+        .and_then(|()| fs::remove_file(&probe))
+        .map_err(|e| format!("В папку {} не сохранить: {e}", folder.display()))
+}
+
 #[tauri::command]
-pub async fn settings_folder(window: WebviewWindow) -> Result<Option<std::path::PathBuf>> {
+pub async fn settings_folder(
+    app: State<'_, App>,
+    window: WebviewWindow,
+) -> Result<Option<PathBuf>> {
     let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    background(move || shell::pick_folder(owner)).await
+    let now = app.clips();
+    background(move || shell::pick_folder(owner, &now)).await
+}
+
+/// What runs now, to choose from what counts as a game.
+#[tauri::command]
+pub async fn settings_programs() -> Result<Vec<Program>> {
+    background(|| Ok(game::programs())).await
 }
 
 /// Opens the file for whoever prefers it.
 #[tauri::command]
 pub async fn settings_file(app: State<'_, App>) -> Result<()> {
     shell::edit(&app.paths.settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_cannot_take_clips_is_refused() {
+        let folder = std::env::temp_dir().join(format!("limerecord-{}", std::process::id()));
+        let new = folder.join("new");
+        assert_eq!(try_folder(&new), Ok(()));
+        assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
+        let file = folder.join("file");
+        fs::write(&file, "").unwrap();
+        assert!(try_folder(&file).is_err());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

@@ -2,9 +2,10 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::{ptr, slice};
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
@@ -15,10 +16,13 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, ILCreateFromPathW,
-    ILFree, SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
-    ShellExecuteW,
+    ILFree, IShellItem, SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos,
+};
 use windows::core::{Error, HSTRING, PCWSTR, w};
 
 use crate::Result;
@@ -32,6 +36,13 @@ fn text(error: Error) -> String {
 pub fn message(problem: &str) {
     let title = w!("LimeRecord не запустился");
     unsafe { MessageBoxW(None, &HSTRING::from(problem), title, MB_OK | MB_ICONERROR) };
+}
+
+/// Shows a window beside all monitors, without giving it the keyboard. A place like that cannot be
+/// asked for when the window is made: it would appear in the middle of the screen.
+pub fn show_out_of_sight(window: isize) {
+    let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+    let _ = unsafe { SetWindowPos(HWND(window as *mut _), None, -20_000, 0, 0, 0, flags) };
 }
 
 /// A list of one path as the shell takes it, ended by two NULs.
@@ -125,16 +136,27 @@ pub fn reveal(path: &Path) -> Result<()> {
     }
 }
 
-/// Lets the user choose a folder. `None` if they change their mind.
-pub fn pick_folder(owner: isize) -> Result<Option<PathBuf>> {
-    let owner = windows::Win32::Foundation::HWND(owner as *mut _);
+/// Lets the user choose the folder for clips, beginning at `now`. `None` if they change their mind.
+pub fn pick_folder(owner: isize, now: &Path) -> Result<Option<PathBuf>> {
+    // A second click may come before the dialog blocks the window.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let Ok(_open) = OPEN.try_lock() else {
+        return Ok(None);
+    };
+    let owner = HWND(owner as *mut _);
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(text)?;
         let pick = || {
             dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-            dialog.SetTitle(w!("Папка для клипов"))?;
+            dialog.SetTitle(w!("Папка для откатов и записей"))?;
+            // The folder for clips is made with the first of them.
+            if let Some(there) = now.ancestors().find(|folder| folder.is_dir()) {
+                let there = HSTRING::from(there);
+                let item: IShellItem = SHCreateItemFromParsingName(&there, None)?;
+                dialog.SetFolder(&item)?;
+            }
             dialog.Show(Some(owner))?;
             let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = String::from_utf16_lossy(slice::from_raw_parts(name.0, name.len()));

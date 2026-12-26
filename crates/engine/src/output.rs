@@ -1134,7 +1134,9 @@ pub(crate) mod tests {
             let path = disk.join(name);
             let from = session.shown / FPS;
             session.start_recording(&path).unwrap();
-            session.play(from + 6);
+            session.play(from + 9);
+            // The answer comes when all of this has been written.
+            assert!(!session.is_broken());
             let ballast = disk.join("ballast");
             fill(&ballast);
             // By then the file has long outgrown the clusters it had.
@@ -1146,7 +1148,7 @@ pub(crate) mod tests {
             let saved = saving.wait().unwrap();
             assert!(is_full(saved.cut.as_ref().unwrap()), "{saved:?}");
             let (_, key, pictures) = inspect(&path);
-            assert!(key && pictures >= 4 * FPS as usize, "{pictures}");
+            assert!(key && pictures >= 6 * FPS as usize, "{name}: {pictures}");
             let error = lost.wait().unwrap_err();
             assert!(is_full(&error), "{error}");
             assert!(!disk.join("replay.mp4").exists());
@@ -1159,7 +1161,7 @@ pub(crate) mod tests {
         let from = session.shown;
         let saving = session.save_replay_since(&path, from - 5 * FPS);
         session.play(from / FPS + 3);
-        saving.wait().unwrap();
+        assert!(saving.wait().unwrap().cut.is_none());
         session.finish();
         fs::remove_file(path).unwrap();
     }

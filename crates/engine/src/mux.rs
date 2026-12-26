@@ -195,6 +195,9 @@ impl Muxer {
                     ff::av_dict_set(&mut options, c"movflags".as_ptr(), flags.as_ptr(), 0),
                 )?;
             }
+            // FFmpeg would keep up to 256 KB of what is finished back, and that is lost when the
+            // program is killed or somebody else fills the disk.
+            (*self.context).flush_packets = 1;
             let written = ff::avformat_write_header(self.context, &mut options);
             ff::av_dict_free(&mut options);
             check("avformat_write_header", written)?;
@@ -404,8 +407,11 @@ mod tests {
             for (stream, packet) in &clip.packets {
                 muxer.write(*stream, &mut packet.share().unwrap()).unwrap();
             }
-            // As when the program is killed: nobody completes the file.
+            let size = || std::fs::metadata(&path).unwrap().len();
+            let written = size();
+            // Nobody completes the file.
             drop(muxer);
+            assert_eq!(size(), written, "{name} was not on the disk yet");
             let (_, key, pictures) = inspect(&path);
             assert!(key);
             assert!(

@@ -6,6 +6,7 @@
 //! its own, is interrupted only by that program's own streams.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,12 @@ const POLL: Duration = Duration::from_millis(10);
 const SCAN: Duration = Duration::from_secs(1);
 /// Pause before trying a source again that could not be opened.
 const RETRY: Duration = Duration::from_secs(5);
+/// A source that delivers nothing for this long is opened anew. Normally a packet arrives every
+/// 10 ms, in silence too.
+const DEAF: Duration = Duration::from_secs(3);
+/// When the clock moves on by more than this at once, in frames, the computer has slept. Hours of
+/// silence in the tracks would take gigabytes, and the picture has a hole there anyway.
+const SLEEP: i64 = SAMPLE_RATE as i64 * 60;
 
 /// Executable name of the game, such as `GTA5.exe`. It can change while a session runs; the sound
 /// follows within a second.
@@ -121,7 +128,7 @@ pub struct SourceStats {
     pub channels: u16,
     /// Interruptions in the middle of sound, each of them corrected by a jump.
     pub jumps: u64,
-    /// Why it could not be opened at some point.
+    /// Why it could not be opened at some point, or had to be opened anew.
     pub error: Option<String>,
 }
 
@@ -189,6 +196,8 @@ struct Source {
     /// Cleared by whoever is done with the source first: the scanner when the program has gone,
     /// the mixing thread when the capture broke off.
     alive: Arc<AtomicBool>,
+    /// When its latest packet arrived.
+    heard: Instant,
 }
 
 enum Event {
@@ -216,7 +225,8 @@ impl Drop for Scanner {
     }
 }
 
-/// Records all tracks until `stop` is set.
+/// Records all tracks until `stop` is set. Sets it itself when the computer has slept, and ends
+/// where it fell asleep.
 ///
 /// `begin` is called once everything that plays now is connected, so that the recording has sound
 /// from its first moment; it returns the start of the recording in 100 ns units of the
@@ -249,27 +259,43 @@ pub fn record(
         .collect();
     let mut arrived = Vec::new();
     let mut placed = Vec::new();
+    let mut time = 0;
     let mut end = None;
     loop {
+        let before = mem::replace(&mut time, frames_between(origin, now()));
+        let slept = time - before > SLEEP;
+        if slept {
+            stop.store(true, Ordering::Relaxed);
+            end = Some(end.map_or(before, |end: i64| end.min(before)));
+        }
         receive(&events, &mut arrived, &mut stats);
         open.extend(arrived.drain(..).map(|s| (s, Timeline::new(origin))));
         open.retain_mut(|(source, timeline)| {
             let read = source.input.read(|packet| {
+                source.heard = Instant::now();
                 let at = timeline.place(packet.position, packet.samples, &mut placed);
-                for &track in source.key.tracks() {
-                    mixer.add(track, at, &placed);
+                // The mixer makes room for everything up to a packet. One from beyond a sleep, or
+                // with a time that a driver got wrong, must not cost gigabytes.
+                if !slept && at < time + SLEEP {
+                    for &track in source.key.tracks() {
+                        mixer.add(track, at, &placed);
+                    }
                 }
                 Ok(())
             });
-            let keep = read.is_ok() && source.alive.load(Ordering::Relaxed);
+            let deaf = !slept && source.heard.elapsed() > DEAF;
+            let keep = read.is_ok() && !deaf && source.alive.load(Ordering::Relaxed);
             if !keep {
                 source.alive.store(false, Ordering::Relaxed);
-                stats.source(source.key.tracks()[0], &source.name).jumps += timeline.jumps;
+                let stats = stats.source(source.key.tracks()[0], &source.name);
+                stats.jumps += timeline.jumps;
+                if deaf {
+                    stats.error = Some("it stopped delivering packets".into());
+                }
             }
             keep
         });
 
-        let time = frames_between(origin, now());
         if end.is_none() && stop.load(Ordering::Relaxed) {
             end = Some(time);
         }
@@ -400,6 +426,7 @@ fn scan(config: &AudioConfig, stop: &AtomicBool, sender: &Sender<Event>, ready: 
                             key: key.clone(),
                             name: name.clone(),
                             alive,
+                            heard: Instant::now(),
                         };
                         if sender.send(Event::Opened(source)).is_err() {
                             return;

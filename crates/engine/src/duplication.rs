@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
@@ -11,12 +12,15 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-use crate::Result;
 use crate::d3d::{Display, displays};
 use crate::pointer::{Pointer, PointerShape};
+use crate::{Error, Result};
 
-/// How often to try again while the desktop is out of reach.
+/// How often to try again while the desktop is out of reach. A mode switch is over in a moment.
 const RETRY: Duration = Duration::from_millis(50);
+/// After as many tries it is more likely the lock screen, which can stay for hours.
+const PATIENCE: u32 = 100;
+const RARE_RETRY: Duration = Duration::from_millis(500);
 
 pub struct Duplication {
     output: IDXGIOutput1,
@@ -26,6 +30,8 @@ pub struct Duplication {
     active: Option<IDXGIOutputDuplication>,
     /// Whether the active duplication has delivered a picture. Until then its texture is blank.
     has_image: bool,
+    /// How often the desktop has been refused in a row, and when to try again.
+    refused: u32,
     retry_at: Instant,
     pointer: Pointer,
     /// Size of the monitor, which a game can change.
@@ -71,19 +77,33 @@ impl Drop for DesktopImage<'_> {
 
 impl Duplication {
     pub fn new(display: &Display, device: &ID3D11Device) -> Result<Self> {
-        let active = unsafe { display.output.DuplicateOutput(device)? };
-        let mode = unsafe { active.GetDesc() }.ModeDesc;
-        Ok(Self {
+        let mut duplication = Self {
             output: display.output.clone(),
             name: display.name.clone(),
             device: device.clone(),
-            active: Some(active),
+            active: None,
             has_image: false,
+            refused: 0,
             retry_at: Instant::now(),
             pointer: Pointer::default(),
-            width: mode.Width,
-            height: mode.Height,
-        })
+            width: display.width,
+            height: display.height,
+        };
+        match duplication.connect() {
+            // The lock screen and UAC prompts let nobody look, but they pass.
+            Err(e) if e.code() == E_ACCESSDENIED => {}
+            connected => connected.map_err(Error::Screen)?,
+        }
+        Ok(duplication)
+    }
+
+    fn connect(&mut self) -> windows::core::Result<()> {
+        let active = unsafe { self.output.DuplicateOutput(&self.device)? };
+        let mode = unsafe { active.GetDesc() }.ModeDesc;
+        (self.width, self.height) = (mode.Width, mode.Height);
+        self.active = Some(active);
+        self.has_image = false;
+        Ok(())
     }
 
     /// Takes the desktop image if it changed since the previous call. Never waits: the caller
@@ -136,26 +156,25 @@ impl Duplication {
             return Ok(false);
         }
         unsafe { self.device.GetDeviceRemovedReason()? };
-        match unsafe { self.output.DuplicateOutput(&self.device) } {
-            Ok(active) => {
-                let mode = unsafe { active.GetDesc() }.ModeDesc;
-                (self.width, self.height) = (mode.Width, mode.Height);
-                self.active = Some(active);
-                self.has_image = false;
-                Ok(true)
-            }
-            Err(_) => {
-                // Refused by the secure desktop or in the middle of a mode switch. A monitor that
-                // was unplugged or switched off comes back as a new output under the same name.
-                if let Ok(found) = displays()
-                    && let Some(display) = found.into_iter().find(|d| d.name == self.name)
-                {
-                    self.output = display.output;
-                }
-                self.retry_at = Instant::now() + RETRY;
-                Ok(false)
-            }
+        if self.connect().is_ok() {
+            self.refused = 0;
+            return Ok(true);
         }
+        // Refused by the secure desktop or in the middle of a mode switch. A monitor that was
+        // unplugged or switched off comes back as a new output under the same name.
+        if let Ok(found) = displays()
+            && let Some(display) = found.into_iter().find(|d| d.name == self.name)
+        {
+            self.output = display.output;
+        }
+        self.refused = self.refused.saturating_add(1);
+        let wait = if self.refused < PATIENCE {
+            RETRY
+        } else {
+            RARE_RETRY
+        };
+        self.retry_at = Instant::now() + wait;
+        Ok(false)
     }
 }
 

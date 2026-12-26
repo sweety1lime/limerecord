@@ -80,6 +80,10 @@ try {
     Copy-Item "$ffmpeg\bin\*.dll", "$ffmpeg\bin\ffmpeg.exe", "$ffmpeg\bin\ffprobe.exe" $files
     Copy-Item "$root\LICENSE" "$files\LICENSE.txt"
     Copy-Item "$ffmpeg\LICENSE.txt" "$files\LICENSE-FFmpeg.txt"
+    # The fonts are inside the window, and their licences have to go with them.
+    foreach ($font in Get-ChildItem "$root\crates\window\ui\fonts\*-LICENSE.txt") {
+        Copy-Item $font.FullName "$files\LICENSE-$($font.Name -replace '-LICENSE')"
+    }
     [System.IO.File]::WriteAllLines("$files\LICENSES-libraries.txt", [string[]](Get-Licenses $metadata), $utf8)
 
     # A computer without the Visual C++ redistributable would not start such a program, and the ones

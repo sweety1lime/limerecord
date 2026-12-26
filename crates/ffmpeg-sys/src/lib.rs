@@ -30,9 +30,17 @@ pub const fn AVERROR(errnum: i32) -> i32 {
     -errnum
 }
 
-/// `EAGAIN` as the MSVC runtime defines it. FFmpeg returns `AVERROR(EAGAIN)` when a codec
-/// needs more input before it can give output, or the other way round.
+// Error numbers as the MSVC runtime defines them.
+
+/// FFmpeg returns `AVERROR(EAGAIN)` when a codec needs more input before it can give output, or
+/// the other way round.
 pub const EAGAIN: i32 = 11;
+/// No such file or folder.
+pub const ENOENT: i32 = 2;
+/// Not allowed.
+pub const EACCES: i32 = 13;
+/// The disk is full.
+pub const ENOSPC: i32 = 28;
 
 /// `AVERROR_EOF`, which is `FFERRTAG('E', 'O', 'F', ' ')`.
 pub const AVERROR_EOF: i32 = -i32::from_le_bytes(*b"EOF ");

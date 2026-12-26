@@ -1,6 +1,6 @@
 // All clips, the newest one large: after saving a replay it is the one people come for.
 
-import { $, attempt, clock, day, el, hour, info, invoke, note, picture, size, title } from "./common.js";
+import { $, attempt, clock, day, el, facts, hour, info, invoke, names, note, picture, size } from "./common.js";
 
 const PAGE = 60;
 let chosen = "";
@@ -10,6 +10,8 @@ export function open(place, openClip) {
   place.append(root);
   let known = null;
   let shown = PAGE;
+  // Usually the list is there at once, and a word that only flashes would be in the way.
+  const patience = setTimeout(() => root.append(el("p", { className: "wait", textContent: "Читаю клипы" })), 300);
 
   async function load() {
     if (document.hidden) return;
@@ -17,12 +19,14 @@ export function open(place, openClip) {
     try {
       clips = await invoke("clips");
     } catch (error) {
+      clearTimeout(patience);
       if (known === String(error)) return;
       known = String(error);
       const again = el("button", { textContent: "Попробовать ещё раз", onclick: () => { known = null; load(); } });
-      root.replaceChildren(message("Клипы не читаются", String(error), again));
+      root.replaceChildren(el("div", { className: "card" }, el("h1", { textContent: "Клипы не читаются" }), el("p", { textContent: String(error) }), again));
       return;
     }
+    clearTimeout(patience);
     const now = JSON.stringify(clips);
     if (now === known) return;
     known = now;
@@ -31,20 +35,22 @@ export function open(place, openClip) {
 
   async function draw(clips) {
     if (!clips.length) {
-      root.replaceChildren(await empty(change));
+      root.replaceChildren(await blank(change));
       return;
     }
-    const games = [...new Set(clips.map((clip) => clip.game))].sort();
+    // As the clips are: the game played last comes first.
+    const games = [...new Set(clips.map((clip) => clip.game))];
     if (!games.includes(chosen)) chosen = "";
-    const [newest, ...rest] = clips.filter((clip) => !chosen || clip.game === chosen);
-    root.replaceChildren(large(newest, openClip), bar(games, clips), ...days(rest.slice(0, shown)));
+    const [latest, ...rest] = clips.filter((clip) => !chosen || clip.game === chosen);
+    const shelf = el("div", { className: "shelf" }, tools(games, clips), ...days(rest.slice(0, shown), openClip));
     if (rest.length > shown) {
       const more = () => {
         shown += PAGE;
         draw(clips);
       };
-      root.append(el("p", { className: "day" }, el("button", { textContent: `Показать ещё ${Math.min(PAGE, rest.length - shown)}`, onclick: more })));
+      shelf.append(el("button", { textContent: `Показать ещё ${Math.min(PAGE, rest.length - shown)}`, onclick: more }));
     }
+    root.replaceChildren(large(latest, openClip), shelf);
   }
 
   const change = () => attempt(async () => {
@@ -53,87 +59,100 @@ export function open(place, openClip) {
     await load();
   });
 
-  function bar(games, clips) {
-    const folder = el("button", {
-      textContent: "Открыть папку",
-      onclick: () => attempt(() => invoke("clips_open")),
-    });
-    const parts = [el("h2", { textContent: "Все клипы" }), folder, el("button", { textContent: "Сменить папку", onclick: change })];
-    if (games.length < 2) return el("div", { className: "bar" }, parts);
-    const options = [["", "все"], ...games.filter(Boolean).map((game) => [game, game])];
-    const select = el("select", {}, options.map(([value, text]) => el("option", { value, textContent: text })));
-    select.value = chosen;
-    select.onchange = () => {
-      chosen = select.value;
+  function tools(games, clips) {
+    const folders = el("div", { className: "folders" },
+      el("button", { className: "plain", textContent: "Открыть папку", onclick: () => attempt(() => invoke("clips_open")) }),
+      el("button", { className: "plain", textContent: "Сменить папку", onclick: change }));
+    if (games.length < 2) return el("div", { className: "tools" }, folders);
+    const choose = (game) => {
+      chosen = game;
       shown = PAGE;
-      draw(clips).then(() => $("select", root)?.focus());
+      draw(clips).then(() => $(".choices [aria-pressed=true]", root)?.focus());
     };
-    return el("div", { className: "bar" }, parts, el("label", {}, "Игра", select));
-  }
-
-  function days(clips) {
-    const parts = [];
-    let last;
-    for (const clip of clips) {
-      const name = day(clip.time);
-      if (name !== last) {
-        last = name;
-        parts.push(el("h3", { className: "day", textContent: name }), el("ul", { className: "clips" }));
-      }
-      const label = clip.game && !chosen ? `${title(clip)}, ${clip.game}` : title(clip);
-      parts.at(-1).append(
-        el("li", {},
-          frame(clip, openClip),
-          el("div", { className: "name" }, el("span", { textContent: label, title: clip.name }), el("span", { textContent: hour(clip.time) }))));
-    }
-    return parts;
+    const choice = (game, text) =>
+      el("button", { textContent: text, title: text, "aria-pressed": chosen === game, onclick: () => choose(game) });
+    return el("div", { className: "tools" },
+      el("div", { className: "choices", role: "group", "aria-label": "Игра" },
+        choice("", "Все клипы"), games.filter(Boolean).map((game) => choice(game, game))),
+      folders);
   }
 
   load();
   const timer = setInterval(load, 2000);
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    clearTimeout(patience);
+  };
 }
 
 function large(clip, openClip) {
-  const when = `${day(clip.time)} в ${hour(clip.time)}, ${size(clip.size)}`;
-  return el("section", { className: "newest" },
-    frame(clip, openClip),
-    el("div", {},
-      el("h1", { textContent: clip.game || title(clip) }),
-      el("p", { className: "facts", textContent: clip.game ? `${title(clip)}. ${when}` : when }),
-      el("button", { className: "main", textContent: "Обрезать и отправить", onclick: () => openClip(clip) })));
+  const [name] = names(clip);
+  const length = el("span", { className: "big" });
+  const frame = el("button", { className: "picture", "aria-label": `Открыть клип: ${name}`, onclick: () => openClip(clip) });
+  watch(frame, clip, info(clip), (seconds) => (length.textContent = clock(seconds)));
+  return el("section", { className: "latest" },
+    frame,
+    el("div", { className: "label" },
+      el("div", { className: "words" }, el("h1", { textContent: name, title: name }), el("p", { className: "facts", textContent: facts(clip) })),
+      el("div", { className: "open" }, length, el("button", { className: "main", textContent: "Обрезать и отправить", onclick: () => openClip(clip) })),
+      el("div", { className: "stripes", "aria-hidden": true }, [1, 2, 3, 4, 5].map(() => el("span")))));
 }
 
-function frame(clip, openClip) {
-  const button = el("button", {
-    className: "frame",
-    "aria-label": `${title(clip)}, ${clip.game}, ${day(clip.time)} в ${hour(clip.time)}`,
-    onclick: () => openClip(clip),
-  });
-  const missing = el("span", { className: "missing", textContent: "Читаю клип" });
-  button.append(missing);
-  const load = async () => {
-    try {
-      const { length } = await info(clip);
-      button.append(el("span", { className: "length", textContent: clock(length) }));
-      const image = el("img", { src: await picture(clip), alt: "" });
-      missing.replaceWith(image);
-    } catch {
-      missing.textContent = "Похоже, файл повреждён";
-    }
+/** The clips under the days they are from. */
+function days(clips, openClip) {
+  const sections = [];
+  // The bars compare the clips with the longest of them.
+  const bars = new Map();
+  const measure = (bar, seconds) => {
+    bars.set(bar, seconds);
+    const longest = Math.max(...bars.values());
+    for (const [bar, seconds] of bars) bar.style.width = `${(seconds / longest) * 100}%`;
+    for (const { list } of sections) list.classList.toggle("hours", longest >= 3600);
   };
-  // Clips far down the list wait until they are scrolled to.
-  new IntersectionObserver((entries, observer) => {
-    if (entries.some((entry) => entry.isIntersecting)) {
-      observer.disconnect();
-      load();
-    }
-  }, { rootMargin: "300px" }).observe(button);
+  for (const clip of clips) {
+    const name = day(clip.time);
+    if (name !== sections.at(-1)?.name) sections.push({ name, list: el("ul", { className: "clips" }) });
+    sections.at(-1).list.append(el("li", {}, row(clip, openClip, measure)));
+  }
+  return sections.map(({ name, list }) => el("section", { className: "day" }, el("h2", { textContent: name }), list));
+}
+
+function row(clip, openClip, measure) {
+  const [name, second] = names(clip);
+  const frame = el("span", { className: "picture" });
+  const digits = el("span", { className: "big" });
+  const bar = el("span");
+  const button = el("button", { className: "row", title: clip.name, onclick: () => openClip(clip) },
+    frame,
+    el("span", { className: "words" }, el("span", { className: "big", textContent: name }), el("span", { textContent: second })),
+    el("span", { className: "length" }, digits, el("span", { className: "bar", "aria-hidden": true }, bar)),
+    el("span", { className: "hour", textContent: hour(clip.time) }),
+    el("span", { className: "size", textContent: size(clip.size) }));
+  // The lengths of all rows are asked for, or the bars would change with every step down the list.
+  watch(frame, clip, info(clip, true), (seconds) => {
+    digits.textContent = clock(seconds);
+    measure(bar, seconds);
+  });
   return button;
 }
 
-function message(heading, text, ...more) {
-  return el("div", { className: "empty" }, el("h1", { textContent: heading }), el("p", {}, text), ...more);
+/** Fills a frame: with the picture once it has been scrolled to, or with what is wrong. */
+function watch(frame, clip, asked, tell) {
+  const words = el("span", { textContent: "Читаю клип" });
+  frame.append(words);
+  const broken = () => {
+    words.textContent = "Файл повреждён";
+    frame.classList.add("broken");
+  };
+  asked.then(({ length }) => tell(length), broken);
+  new IntersectionObserver((entries, observer) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return;
+    observer.disconnect();
+    asked.then(() => picture(clip)).then(
+      (source) => words.replaceWith(el("img", { src: source, alt: "" })),
+      broken,
+    );
+  }, { root: $("#page"), rootMargin: "300px" }).observe(frame);
 }
 
 /** Lets the user choose where clips go from now on. */
@@ -147,14 +166,20 @@ async function changeFolder() {
   return true;
 }
 
-async function empty(change) {
+/** No clips yet: how to get one and where it will be. */
+async function blank(change) {
   const page = await invoke("settings_read").catch(() => null);
   const keys = page?.settings.hotkeys;
-  if (!keys) return message("Клипов пока нет", "Они появятся здесь, когда ты сохранишь откат.");
-  return el("div", { className: "empty" },
-    el("h1", { textContent: "Клипов пока нет" }),
-    el("p", {}, "Нажми ", el("kbd", { textContent: keys.save_replay }), " в игре, и последние минуты окажутся здесь. ",
-      el("kbd", { textContent: keys.record }), " начинает и останавливает обычную запись."),
-    el("p", { textContent: `Всё сохраняется в папку ${page.settings.files.folder || page.usual_folder}.` }),
-    el("button", { textContent: "Выбрать другую папку", onclick: change }));
+  const about = !keys
+    ? [el("p", { textContent: "Они появятся здесь, когда ты сохранишь откат." })]
+    : [
+      el("p", {}, "Нажми ", el("kbd", { textContent: keys.save_replay }), " в игре, и последние минуты окажутся здесь. ",
+        el("kbd", { textContent: keys.record }), " начинает и останавливает обычную запись."),
+      el("div", {},
+        el("p", { textContent: `Всё сохраняется в папку ${page.settings.files.folder || page.usual_folder}.` }),
+        el("button", { textContent: "Выбрать другую папку", onclick: change })),
+    ];
+  return el("div", { className: "blank" },
+    el("div", { className: "cassette" }, $("#blank-cassette").content.cloneNode(true), el("h1", { textContent: "Клипов пока нет" })),
+    el("div", { className: "about" }, about));
 }

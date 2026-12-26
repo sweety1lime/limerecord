@@ -121,6 +121,9 @@ pub fn output(command: &mut Command) -> Result<Vec<u8>> {
 
 /// The last thing FFmpeg says is usually the reason.
 pub fn last_line(errors: &str) -> String {
+    if errors.contains("No space left on device") {
+        return "На диске кончилось место. Освободи его и попробуй снова.".into();
+    }
     match errors.lines().rfind(|line| !line.trim().is_empty()) {
         Some(line) => format!("FFmpeg: {}", line.trim()),
         None => "FFmpeg остановился без объяснений".into(),

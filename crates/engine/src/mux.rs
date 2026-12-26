@@ -1,7 +1,9 @@
 //! Writing encoded streams into MKV or MP4 through libavformat.
 
 use std::ffi::{CStr, CString};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
 
@@ -86,8 +88,13 @@ impl Drop for Stream {
     }
 }
 
+/// How much of an MP4 changes its meaning when the file is finished: the file type and two headers
+/// behind it.
+const BEGINNING: usize = 64;
+
 pub(crate) struct Muxer {
     context: *mut ff::AVFormatContext,
+    path: PathBuf,
     /// Time base of the encoder behind each stream; packets arrive in it.
     source_time_bases: Vec<ff::AVRational>,
     file_open: bool,
@@ -100,21 +107,22 @@ impl Muxer {
     /// Creates a file whose container follows from the extension (`.mkv`, `.mp4`).
     pub fn create(path: &Path, streams: &[Stream]) -> Result<Self> {
         // FFmpeg takes UTF-8 paths on Windows and converts them to UTF-16 itself.
-        let path = path.to_str().ok_or_else(|| {
+        let name = path.to_str().ok_or_else(|| {
             Error::Unsupported(format!("{} is not valid Unicode", path.display()))
         })?;
-        let path = c_string(path)?;
+        let name = c_string(name)?;
         let mut context = ptr::null_mut();
         check("avformat_alloc_output_context2", unsafe {
             ff::avformat_alloc_output_context2(
                 &mut context,
                 ptr::null(),
                 ptr::null(),
-                path.as_ptr(),
+                name.as_ptr(),
             )
         })?;
         let mut muxer = Self {
             context,
+            path: path.into(),
             source_time_bases: Vec::new(),
             file_open: false,
         };
@@ -153,9 +161,8 @@ impl Muxer {
                 }
             }
             // FFmpeg marks HEVC in MP4 as `hev1` by default, which Apple's players refuse.
-            let format = CStr::from_ptr((*(*self.context).oformat).name);
             let codec = (*(*stream).codecpar).codec_id;
-            if format == c"mp4" && codec == ff::AVCodecID::AV_CODEC_ID_HEVC {
+            if self.is_mp4() && codec == ff::AVCodecID::AV_CODEC_ID_HEVC {
                 (*(*stream).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1");
             }
         }
@@ -176,12 +183,28 @@ impl Muxer {
                 )?;
                 self.file_open = true;
             }
-            check(
-                "avformat_write_header",
-                ff::avformat_write_header(self.context, ptr::null_mut()),
-            )?;
+            let mut options = ptr::null_mut();
+            if self.is_mp4() {
+                // An ordinary MP4 cannot be read before its index is written at the very end. This
+                // one grows in pieces that can, from one keyframe to the next, and becomes an
+                // ordinary file when it is finished. Without the delay the sound would begin with
+                // the encoder's padding and the picture that much later.
+                let flags = c"hybrid_fragmented+frag_keyframe+delay_moov";
+                check(
+                    "av_dict_set",
+                    ff::av_dict_set(&mut options, c"movflags".as_ptr(), flags.as_ptr(), 0),
+                )?;
+            }
+            let written = ff::avformat_write_header(self.context, &mut options);
+            ff::av_dict_free(&mut options);
+            check("avformat_write_header", written)?;
         }
         Ok(())
+    }
+
+    fn is_mp4(&self) -> bool {
+        // SAFETY: a context for writing always has a format, and its name is a constant.
+        unsafe { CStr::from_ptr((*(*self.context).oformat).name) == c"mp4" }
     }
 
     pub fn write(&mut self, stream: usize, packet: &mut Packet) -> Result<()> {
@@ -199,13 +222,31 @@ impl Muxer {
         Ok(())
     }
 
-    /// Writes the index and closes the file. Without this an MP4 cannot be played.
+    /// Writes the index and closes the file. When that fails, as on a full disk, everything
+    /// written before can still be read.
     pub fn finish(mut self) -> Result<()> {
-        check("av_write_trailer", unsafe {
+        // FFmpeg first declares the pieces of an MP4 to be plain data, and then the index does not
+        // fit. In that case they have to become pieces again.
+        let pieces = if self.is_mp4() {
+            self.beginning().ok()
+        } else {
+            None
+        };
+        let finished = check("av_write_trailer", unsafe {
             ff::av_write_trailer(self.context)
-        })?;
+        });
         self.close();
-        Ok(())
+        if let (Err(_), Some(pieces)) = (&finished, pieces) {
+            let file = File::options().write(true).open(&self.path);
+            let _ = file.and_then(|mut file| file.write_all(&pieces));
+        }
+        finished.map(|_| ())
+    }
+
+    fn beginning(&self) -> io::Result<[u8; BEGINNING]> {
+        let mut beginning = [0; BEGINNING];
+        File::open(&self.path)?.read_exact(&mut beginning)?;
+        Ok(beginning)
     }
 
     fn close(&mut self) {
@@ -224,6 +265,187 @@ impl Drop for Muxer {
     fn drop(&mut self) {
         if !self.context.is_null() {
             self.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{c_int, c_void};
+    use std::os::windows::fs::FileExt;
+    use std::slice;
+
+    use super::*;
+    use crate::output::tests::{FPS, Folder, KEYFRAMES, Picture, inspect, picture_encoder};
+
+    /// The packets of a clip with pictures and one sound track, in the order they would arrive.
+    struct Clip {
+        streams: Vec<Stream>,
+        packets: Vec<(usize, Packet)>,
+    }
+
+    impl Clip {
+        fn new(seconds: i64) -> Self {
+            let mut video = picture_encoder();
+            let mut audio = AudioEncoder::new().unwrap();
+            let streams = vec![
+                Stream::new(&video, None, true).unwrap(),
+                Stream::audio(&audio, "Mix", true).unwrap(),
+            ];
+            let mut packets = Vec::new();
+            let mut picture = Picture::new();
+            for number in 0..seconds * FPS {
+                video.send(picture.at(number)).unwrap();
+                while let Some(packet) = video.receive().unwrap() {
+                    packets.push((0, packet));
+                }
+                let sound = vec![0.1; 48_000 / FPS as usize * 2];
+                let mut sink = |packet| {
+                    packets.push((1, packet));
+                    Ok(())
+                };
+                audio.encode(&sound, &mut sink).unwrap();
+            }
+            Self { streams, packets }
+        }
+
+        /// Writes everything, or as much as the muxer takes, and finishes.
+        fn write(&self, mut muxer: Muxer) -> Result<()> {
+            let written = self.packets.iter().try_for_each(|(stream, packet)| {
+                let mut packet = packet.share()?;
+                muxer.write(*stream, &mut packet)
+            });
+            let finished = muxer.finish();
+            written.and(finished)
+        }
+    }
+
+    /// Stands between a muxer and its file: a disk that has room for so many bytes.
+    struct SmallDisk {
+        file: File,
+        at: u64,
+        room: u64,
+        /// What FFmpeg writes through. It outlives the muxer.
+        io: *mut ff::AVIOContext,
+    }
+
+    impl SmallDisk {
+        fn under(muxer: &mut Muxer, room: u64) -> Box<Self> {
+            const BUFFER: usize = 4096;
+            // What has been written so far is on the disk once the file is closed.
+            unsafe { ff::avio_closep(&mut (*muxer.context).pb) };
+            muxer.file_open = false;
+            let file = File::options().write(true).open(&muxer.path).unwrap();
+            let written = file.metadata().unwrap().len() as i64;
+            let mut disk = Box::new(Self {
+                file,
+                at: 0,
+                room,
+                io: ptr::null_mut(),
+            });
+            unsafe {
+                disk.io = ff::avio_alloc_context(
+                    ff::av_malloc(BUFFER) as *mut u8,
+                    BUFFER as c_int,
+                    1,
+                    &raw mut *disk as *mut c_void,
+                    None,
+                    Some(Self::write),
+                    Some(Self::seek),
+                );
+                (*muxer.context).pb = disk.io;
+                assert_eq!(ff::avio_seek(disk.io, written, 0), written);
+            }
+            disk
+        }
+
+        unsafe extern "C" fn write(disk: *mut c_void, data: *const u8, size: c_int) -> c_int {
+            let disk = unsafe { &mut *(disk as *mut Self) };
+            let data = unsafe { slice::from_raw_parts(data, size as usize) };
+            let fits = data.len().min(disk.room.saturating_sub(disk.at) as usize);
+            disk.file.seek_write(&data[..fits], disk.at).unwrap();
+            disk.at += fits as u64;
+            if fits < data.len() {
+                return ff::AVERROR(ff::ENOSPC);
+            }
+            size
+        }
+
+        unsafe extern "C" fn seek(disk: *mut c_void, offset: i64, whence: c_int) -> i64 {
+            const SIZE: c_int = 0x10000;
+            let disk = unsafe { &mut *(disk as *mut Self) };
+            match whence {
+                SIZE => disk.file.metadata().unwrap().len() as i64,
+                _ => {
+                    assert_eq!(whence, 0, "FFmpeg seeks from the beginning");
+                    disk.at = offset as u64;
+                    offset
+                }
+            }
+        }
+    }
+
+    impl Drop for SmallDisk {
+        fn drop(&mut self) {
+            unsafe {
+                ff::av_freep(&raw mut (*self.io).buffer as *mut c_void);
+                ff::avio_context_free(&mut self.io);
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_that_breaks_off_can_be_read() {
+        let folder = Folder::new("broken-off");
+        let clip = Clip::new(9);
+        for name in ["a.mp4", "a.mkv"] {
+            let path = folder.0.join(name);
+            let mut muxer = Muxer::create(&path, &clip.streams).unwrap();
+            for (stream, packet) in &clip.packets {
+                muxer.write(*stream, &mut packet.share().unwrap()).unwrap();
+            }
+            // As when the program is killed: nobody completes the file.
+            drop(muxer);
+            let (_, key, pictures) = inspect(&path);
+            assert!(key);
+            assert!(
+                pictures as i64 >= 8 * FPS - 2,
+                "{name}: {pictures} pictures"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_can_get_full_at_any_moment() {
+        let folder = Folder::new("full");
+        let clip = Clip::new(9);
+        let path = folder.0.join("whole.mp4");
+        clip.write(Muxer::create(&path, &clip.streams).unwrap())
+            .unwrap();
+        let whole = std::fs::metadata(&path).unwrap().len();
+        let (_, _, all) = inspect(&path);
+
+        // While it grows, and then byte by byte while the index is being written.
+        let index = whole - 4_000;
+        let rooms = (3..10).map(|tenth| whole * tenth / 10);
+        for room in rooms.chain((index..whole).step_by(97)) {
+            let path = folder.0.join(format!("{room}.mp4"));
+            let mut muxer = Muxer::create(&path, &clip.streams).unwrap();
+            let _disk = SmallDisk::under(&mut muxer, room);
+            let error = clip.write(muxer).unwrap_err();
+            assert_eq!(
+                error.file_trouble(),
+                Some(std::io::ErrorKind::StorageFull),
+                "{error}"
+            );
+            let (_, key, pictures) = inspect(&path);
+            assert!(key);
+            // At most the piece under way is lost.
+            let fits = all as f64 * room as f64 / whole as f64;
+            assert!(
+                pictures as f64 >= fits - KEYFRAMES as f64 - 2.0,
+                "{pictures} pictures of {all} with {room} bytes of {whole}"
+            );
         }
     }
 }

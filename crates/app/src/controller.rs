@@ -10,7 +10,7 @@ use limerecord_common::game::{Detector, Game, folder_name};
 use limerecord_common::paths::{self, Paths};
 use limerecord_common::settings::{Audio, Replay, Settings, Video};
 use limerecord_engine::audio::tracks::{AudioConfig, CurrentGame};
-use limerecord_engine::d3d::{displays, graphics_cards};
+use limerecord_engine::d3d::{display, displays, graphics_cards};
 use limerecord_engine::encode::EncoderChoice;
 use limerecord_engine::output::{Rest, SavedFile, Saving};
 use limerecord_engine::recorder::{Recorder, RecorderConfig};
@@ -20,6 +20,7 @@ use limerecord_engine::{Error, Result};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
+use crate::reason::{self, explain};
 use crate::sound::{self, Signal};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -29,6 +30,9 @@ const LOOK: Duration = Duration::from_secs(1);
 /// it keeps failing, up to a minute.
 const RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// A failure is worth a notice when there has been another one within this time. A driver that
+/// restarts, or Windows that is not ready yet, is over by the next attempt.
+const AGAIN: Duration = Duration::from_secs(10 * 60);
 /// A session of this length works. An encoder may open and still fail at its first frame.
 const PROOF: Duration = Duration::from_secs(10);
 /// How long the monitor has to show another size before the session adapts to it.
@@ -86,8 +90,15 @@ struct Session {
     recorder: Recorder,
     plan: Plan,
     begun: Instant,
-    /// Whether the user knows that the replay does not fit on the disk.
+    /// Whether the user knows that the disk does not take the whole replay.
     cut: bool,
+}
+
+/// What a file is that is being completed.
+#[derive(Clone, Copy)]
+enum Kind {
+    Replay,
+    Recording,
 }
 
 /// What a session that has ended still has of the last minutes.
@@ -95,7 +106,14 @@ struct Earlier {
     rest: Rest,
     /// Of its file, after the time it ended.
     name: String,
+    why: &'static str,
 }
+
+/// Why sessions end while the recorder goes on, in words for the middle of a sentence.
+const RESIZED: &str = "сменилось разрешение экрана";
+const CHANGED: &str = "сменились настройки";
+const SLEPT: &str = "компьютер засыпал";
+const FAILED: &str = "случился сбой";
 
 /// Notices that a game has switched the monitor to a size of its own. The video keeps the size it
 /// began with, and the game lies between black bars until the session begins anew.
@@ -139,14 +157,15 @@ pub struct Controller<E: Fn(Event)> {
     game: CurrentGame,
     session: Option<Session>,
     recording: bool,
-    saving: Vec<Saving>,
+    saving: Vec<(Kind, Saving)>,
     /// The oldest first.
     earlier: Vec<Earlier>,
     /// When to try again, after a failure, and how long to wait after the next one.
     retry: Option<Instant>,
     wait: Duration,
-    /// The latest failure, so that it is told once and not at every attempt.
-    failure: Option<String>,
+    /// Why there is no session, and whether the user knows.
+    failure: Option<(String, bool)>,
+    failed: Option<Instant>,
     looked: Option<Instant>,
     playing: Option<Game>,
     /// When each game was in front for the first time. Its replays begin there.
@@ -170,6 +189,7 @@ impl<E: Fn(Event)> Controller<E> {
             retry: None,
             wait: RETRY,
             failure: None,
+            failed: None,
             looked: None,
             playing: None,
             seen: Vec::new(),
@@ -185,7 +205,7 @@ impl<E: Fn(Event)> Controller<E> {
         controller
     }
 
-    pub fn run(mut self, commands: Receiver<Command>) {
+    pub fn run(mut self, commands: &Receiver<Command>) {
         self.introduce();
         loop {
             self.tick();
@@ -197,7 +217,7 @@ impl<E: Fn(Event)> Controller<E> {
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        self.end_session();
+        self.end_session(CHANGED);
         self.paths.log("stopped");
         (self.events)(Event::Stopped);
     }
@@ -235,14 +255,16 @@ impl<E: Fn(Event)> Controller<E> {
             self.looked = Some(Instant::now());
             if modified(&self.paths.settings) != self.settings_changed {
                 self.read_settings();
+                // Whoever has just changed something wants to know at once if it does not work.
+                self.failed = Some(Instant::now());
             }
             self.look_for_game();
             self.forget_outdated();
         }
         for index in (0..self.saving.len()).rev() {
-            if let Some(result) = self.saving[index].poll() {
-                self.saving.remove(index);
-                self.report(result);
+            if let Some(result) = self.saving[index].1.poll() {
+                let (kind, _) = self.saving.remove(index);
+                self.report(kind, result);
             }
         }
         self.keep_session();
@@ -280,7 +302,7 @@ impl<E: Fn(Event)> Controller<E> {
         // A recording is not cut in two either.
         if self.fit.look(fits, game, kept) && !self.recording && self.saving.is_empty() {
             self.paths.log("the monitor has another size now");
-            self.end_session();
+            self.end_session(RESIZED);
         }
     }
 
@@ -322,7 +344,7 @@ impl<E: Fn(Event)> Controller<E> {
                 self.forget_failures();
                 (self.events)(Event::Settings(Box::new(self.settings.clone())));
             }
-            Err(e) => self.notice("Ошибка в настройках, действуют прежние", &e),
+            Err(e) => self.notice("Ошибка в настройках, действуют прежние", e),
         }
     }
 
@@ -334,24 +356,24 @@ impl<E: Fn(Event)> Controller<E> {
                 self.forget_failures();
             }
             if !running {
-                self.end_session();
-                self.try_later();
+                self.end_session(SLEPT);
             }
         }
         if let Some(session) = &mut self.session
-            && session.recorder.is_replay_cut()
             && !session.cut
+            && let Some(e) = session.recorder.replay_error()
         {
             session.cut = true;
-            let text = "Наготове только последние две минуты. Проверь место на диске.";
-            self.notice("Откат не пишется на диск", text);
+            self.paths.log(&format!("replay not kept on disk: {e}"));
+            let (title, text) = reason::explain_buffer(e);
+            self.warn(title, text);
         }
         if self.recording
             && let Some(session) = &self.session
             && session.recorder.is_recording_broken()
         {
-            // Stopping completes the file and tells why it broke off.
-            self.toggle_recording();
+            // Completes the file and tells why it broke off.
+            self.stop_recording();
         }
         // A recording is not cut in two for new settings; they wait until its file is complete.
         if self.recording || !self.saving.is_empty() {
@@ -364,7 +386,7 @@ impl<E: Fn(Event)> Controller<E> {
             .as_ref()
             .is_some_and(|s| s.plan != plan || plan.replay.is_none())
         {
-            self.end_session();
+            self.end_session(CHANGED);
         }
         if self.session.is_none()
             && plan.replay.is_some()
@@ -383,7 +405,7 @@ impl<E: Fn(Event)> Controller<E> {
         }
     }
 
-    /// Whether it worked. A failure is told to the user.
+    /// Whether it worked.
     fn start_session(&mut self, plan: Plan) -> bool {
         let begun = Instant::now();
         match self.open_recorder(&plan) {
@@ -407,26 +429,15 @@ impl<E: Fn(Event)> Controller<E> {
                 true
             }
             Err(e) => {
-                self.fail(e);
-                self.try_later();
+                self.fail(&e, false);
                 false
             }
         }
     }
 
     fn open_recorder(&self, plan: &Plan) -> Result<Recorder> {
-        let monitor = plan.video.monitor;
-        let display = displays()?
-            .into_iter()
-            .enumerate()
-            .find(|(index, display)| match monitor {
-                0 => display.primary,
-                _ => index + 1 == monitor,
-            })
-            .map(|(_, display)| display)
-            .ok_or_else(|| Error::Unsupported(format!("монитор {monitor} не найден")))?;
         Recorder::start(RecorderConfig {
-            display,
+            display: display(plan.video.monitor)?,
             fps: plan.video.fps,
             encoder: Some(plan.video.encoder.as_str())
                 .filter(|name| !name.is_empty())
@@ -445,44 +456,62 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     /// Ends the session and completes its files.
-    fn end_session(&mut self) {
+    fn end_session(&mut self, why: &'static str) {
         let Some(session) = self.session.take() else {
             return;
         };
-        let was_recording = std::mem::take(&mut self.recording);
-        let (result, rest) = session.recorder.finish();
-        for saving in std::mem::take(&mut self.saving) {
-            self.report(saving.wait());
+        let recorded = std::mem::take(&mut self.recording);
+        let by_itself = !session.recorder.is_running();
+        let ended = session.recorder.finish();
+        for (kind, saving) in std::mem::take(&mut self.saving) {
+            self.report(kind, saving.wait());
         }
         // Whatever ended the session, its last minutes can still be asked for.
-        self.earlier.extend(rest.map(|rest| Earlier {
+        self.earlier.extend(ended.rest.map(|rest| Earlier {
             rest,
             name: replay_name(),
+            why: if ended.session.is_ok() { why } else { FAILED },
         }));
-        match result {
+        match ended.session {
             Ok(end) => {
                 let capture = &end.capture;
                 self.paths.log(&format!(
-                    "session ended: {} frames, {} late, {} dropped",
-                    capture.slots, capture.late, capture.dropped
+                    "session ended{}: {} frames, {} late, {} dropped",
+                    if by_itself { " by a sleep" } else { "" },
+                    capture.slots,
+                    capture.late,
+                    capture.dropped
                 ));
                 for source in end.audio.iter().flat_map(|audio| &audio.sources) {
                     if source.jumps > 0 || source.error.is_some() {
                         self.paths.log(&format!("  sound: {source:?}"));
                     }
                 }
-                if let Some(e) = end.replay_error {
-                    self.paths.log(&format!("replay not kept on disk: {e}"));
-                }
-                if let Some(recording) = end.recording {
-                    self.report(recording);
+                if let Some(recording) = ended.recording {
+                    let saved = recording.is_ok();
+                    self.report(Kind::Recording, recording);
+                    if by_itself && saved {
+                        (self.events)(Event::Hint {
+                            title: "Запись остановилась".into(),
+                            text: "Компьютер засыпал. Всё до этого момента сохранено.".into(),
+                        });
+                    }
                 }
             }
             Err(e) => {
-                if was_recording {
-                    self.notice("Запись прервалась", &e.to_string());
+                // After a bug nothing may be left to tell what has become of it.
+                let recording = ended
+                    .recording
+                    .or_else(|| recorded.then_some(Err(Error::Stopped)));
+                // The user hears of both together.
+                self.fail(&e, recording.is_some());
+                if let Some(recording) = recording {
+                    let cut = recording.map(|saved| SavedFile {
+                        cut: Some(saved.cut.unwrap_or(e)),
+                        ..saved
+                    });
+                    self.report(Kind::Recording, cut);
                 }
-                self.fail(e);
             }
         }
     }
@@ -490,8 +519,15 @@ impl<E: Fn(Event)> Controller<E> {
     fn save_replay(&mut self) {
         let since = self.replay_begins();
         let mut parts = Vec::new();
-        for Earlier { mut rest, name } in std::mem::take(&mut self.earlier) {
+        let mut broken = "";
+        for Earlier {
+            mut rest,
+            name,
+            why,
+        } in std::mem::take(&mut self.earlier)
+        {
             if rest.trim(since) >= WORTH {
+                broken = why;
                 parts.push(self.file(&name).and_then(|path| rest.save(&path, since)));
             }
         }
@@ -502,47 +538,54 @@ impl<E: Fn(Event)> Controller<E> {
         }
         if parts.is_empty() {
             let text = match &self.failure {
-                _ if !self.settings.replay.enabled => "Откат сейчас выключен.",
-                Some(failure) => failure,
-                None => "Экран ещё не записывается.",
+                _ if !self.settings.replay.enabled => "Откат сейчас выключен.".into(),
+                Some((reason, _)) => reason.clone(),
+                None => explain(&Error::NothingYet),
             };
             self.notice("Откат не сохранён", text);
         }
         if parts.len() > 1 {
             (self.events)(Event::Hint {
                 title: "Откат сохраняется по частям".into(),
-                text: "Посреди него запись началась заново: сменилось разрешение экрана или \
-                       настройки. Начало лежит отдельным клипом."
-                    .into(),
+                text: format!(
+                    "Посреди него запись началась заново: {broken}. Начало лежит отдельным клипом."
+                ),
             });
         }
         for part in parts {
             match part {
-                Ok(saving) => self.saving.push(saving),
-                Err(e) => self.notice("Откат не сохранён", &e.to_string()),
+                Ok(saving) => self.saving.push((Kind::Replay, saving)),
+                Err(e) => self.report(Kind::Replay, Err(e)),
+            }
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        self.recording = false;
+        if let Some(session) = &self.session {
+            match session.recorder.stop_recording() {
+                Ok(saving) => self.saving.push((Kind::Recording, saving)),
+                Err(e) => self.report(Kind::Recording, Err(e)),
             }
         }
     }
 
     fn toggle_recording(&mut self) {
         if self.recording {
-            self.recording = false;
-            let Some(session) = &self.session else {
-                return;
-            };
-            match session.recorder.stop_recording() {
-                Ok(saving) => self.saving.push(saving),
-                Err(e) => self.notice("Запись не остановлена", &e.to_string()),
-            }
+            self.stop_recording();
             self.signal(Signal::RecordingStopped);
             return;
         }
         // The video keeps the size it begins with.
         if self.detector.is_in_front() && !self.fits() {
-            self.end_session();
+            self.end_session(RESIZED);
         }
-        if self.session.is_none() && !self.start_session(self.plan()) {
-            return;
+        if self.session.is_none() {
+            // The user is waiting for it, so a failure is to be told at once.
+            self.failed = Some(Instant::now());
+            if !self.start_session(self.plan()) {
+                return;
+            }
         }
         let Some(session) = &self.session else {
             return;
@@ -555,14 +598,14 @@ impl<E: Fn(Event)> Controller<E> {
                 self.recording = true;
                 self.signal(Signal::RecordingStarted);
             }
-            Err(e) => self.notice("Запись не началась", &e.to_string()),
+            Err(e) => self.trouble("Запись не началась", &e),
         }
     }
 
     fn toggle_replay(&mut self) {
         self.settings.replay.enabled = !self.settings.replay.enabled;
         if let Err(e) = self.settings.save(&self.paths.settings) {
-            self.notice("Настройки не сохранены", &e);
+            self.notice("Настройки не сохранены", e);
         }
         self.retry = None;
     }
@@ -578,23 +621,37 @@ impl<E: Fn(Event)> Controller<E> {
         Ok(paths::new_file(&folder, name, extension))
     }
 
-    fn report(&self, result: Result<SavedFile>) {
-        match result {
-            Ok(saved) => {
-                self.paths.log(&format!(
-                    "saved {} ({:.1} s)",
-                    saved.path.display(),
-                    saved.length.as_secs_f64()
-                ));
-                self.signal(Signal::Saved);
+    fn report(&self, kind: Kind, result: Result<SavedFile>) {
+        let saved = match (result, kind) {
+            (Ok(saved), _) => saved,
+            (Err(e), Kind::Replay) => return self.trouble("Откат не сохранён", &e),
+            (Err(e), Kind::Recording) => return self.trouble("Запись не сохранена", &e),
+        };
+        self.paths.log(&format!(
+            "saved {} ({:.1} s)",
+            saved.path.display(),
+            saved.length.as_secs_f64()
+        ));
+        let Some(e) = saved.cut else {
+            return self.signal(Signal::Saved);
+        };
+        self.paths.log(&format!("shorter than it should be: {e}"));
+        let reason = explain(&e);
+        match kind {
+            Kind::Replay => {
+                let length = reason::length(saved.length);
+                let text = format!("{reason} Поместились последние {length}.");
+                self.warn("Откат сохранён не целиком", text);
             }
-            Err(e) => self.notice("Клип не сохранён", &e.to_string()),
+            // A disk that has been pulled out may have lost anything.
+            Kind::Recording if !saved.path.exists() => {
+                self.warn("Запись оборвалась", reason);
+            }
+            Kind::Recording => {
+                let text = format!("{reason} Всё до этого момента сохранено.");
+                self.warn("Запись остановилась", text);
+            }
         }
-    }
-
-    fn try_later(&mut self) {
-        self.retry = Some(Instant::now() + self.wait);
-        self.wait = (self.wait * 2).min(LONGEST_RETRY);
     }
 
     fn forget_failures(&mut self) {
@@ -603,21 +660,43 @@ impl<E: Fn(Event)> Controller<E> {
         self.wait = RETRY;
     }
 
-    /// Tells about a session that does not work, once until something changes.
-    fn fail(&mut self, error: Error) {
-        let text = error.to_string();
-        if self.failure.as_ref() != Some(&text) {
-            self.notice("Экран не записывается", &text);
-            self.failure = Some(text);
+    /// There is no session because of this error; it is tried again later. Unless the user is
+    /// `told` in another way there is one notice, and only if it is not over soon.
+    fn fail(&mut self, error: &Error, told: bool) {
+        self.retry = Some(Instant::now() + self.wait);
+        self.wait = (self.wait * 2).min(LONGEST_RETRY);
+
+        let before = self.failed.replace(Instant::now());
+        let again = before.is_some_and(|time| time.elapsed() < AGAIN);
+        let text = explain(error);
+        let known = self.failure.take_if(|(known, _)| *known == text);
+        if known.is_none() {
+            self.paths.log(&format!("no session: {error}"));
         }
+        let mut told = told || known.is_some_and(|(_, told)| told);
+        if again && !told {
+            self.warn("Экран не записывается", text.clone());
+            told = true;
+        }
+        self.failure = Some((text, told));
     }
 
-    fn notice(&self, title: &str, text: &str) {
+    /// Explains an error to the user. The log gets the original.
+    fn trouble(&self, title: &str, error: &Error) {
+        self.paths.log(&format!("{title}: {error}"));
+        self.warn(title, explain(error));
+    }
+
+    fn notice(&self, title: &str, text: String) {
         self.paths.log(&format!("{title}: {text}"));
+        self.warn(title, text);
+    }
+
+    fn warn(&self, title: &str, text: String) {
         self.signal(Signal::Failed);
         (self.events)(Event::Notice {
             title: title.into(),
-            text: text.into(),
+            text,
         });
     }
 

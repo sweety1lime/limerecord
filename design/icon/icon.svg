@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
+<rect x="1" y="9" width="62" height="46" rx="4" fill="#17181C">
+</rect>
+<rect x="6" y="13.0" width="52" height="2.4" fill="#FBFCFC">
+</rect>
+<rect x="6" y="15.4" width="52" height="2.4" fill="#6FA3EE">
+</rect>
+<rect x="6" y="17.8" width="52" height="2.4" fill="#F6C92F">
+</rect>
+<rect x="6" y="20.2" width="52" height="2.4" fill="#F28F2B">
+</rect>
+<rect x="6" y="22.6" width="52" height="2.4" fill="#4DB391">
+</rect>
+<circle cx="19" cy="40" r="11" fill="#46960A">
+</circle>
+<circle cx="19" cy="40" r="9.02" fill="#F0FAD7">
+</circle>
+<circle cx="19" cy="40" r="7.48" fill="#A5DC28">
+</circle>
+<path d="M19.00 32.08L19.00 47.92M25.86 36.04L12.14 43.96M25.86 43.96L12.14 36.04" stroke="#F0FAD7" stroke-width="1.43">
+</path>
+<circle cx="45" cy="40" r="11" fill="#46960A">
+</circle>
+<circle cx="45" cy="40" r="9.02" fill="#F0FAD7">
+</circle>
+<circle cx="45" cy="40" r="7.48" fill="#A5DC28">
+</circle>
+<path d="M45.00 32.08L45.00 47.92M51.86 36.04L38.14 43.96M51.86 43.96L38.14 36.04" stroke="#F0FAD7" stroke-width="1.43">
+</path>
+</svg>

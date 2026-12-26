@@ -142,17 +142,17 @@ fn main() -> Result<()> {
     }
 
     let usage = monitor.finish()?;
-    let session = recorder.finish().0?;
+    if let Some(e) = recorder.replay_error() {
+        println!("The disk did not take all of the replay: {e}");
+    }
+    let ended = recorder.finish();
     for (saving, since) in saving {
         report(saving.wait(), since);
     }
-    if let Some(result) = session.recording {
+    if let Some(result) = ended.recording {
         report(result, Instant::now());
     }
-    if let Some(e) = session.replay_error {
-        println!("The replay did not fit on the disk: {e}");
-    }
-    let stats = session.capture;
+    let stats = ended.session?.capture;
     println!(
         "Frames: {} due, {} late, {} dropped. CPU {:.2}%, RAM {:.0} MB private, {:.0} MB peak",
         stats.slots,
@@ -173,11 +173,14 @@ fn file(directory: &Path, kind: &str) -> Result<PathBuf> {
 fn report(result: limerecord_engine::Result<limerecord_engine::output::SavedFile>, since: Instant) {
     match result {
         Ok(saved) => println!(
-            "Saved {}: {:.1} s, {:.1} Mbit/s, in {:.1} s",
+            "Saved {}: {:.1} s, {:.1} Mbit/s, in {:.1} s{}",
             saved.path.display(),
             saved.length.as_secs_f64(),
             saved.video_bytes as f64 * 8.0 / saved.length.as_secs_f64().max(0.001) / 1e6,
-            since.elapsed().as_secs_f64()
+            since.elapsed().as_secs_f64(),
+            saved
+                .cut
+                .map_or(String::new(), |e| format!(", shorter than asked for: {e}"))
         ),
         Err(e) => println!("Not saved: {e}"),
     }

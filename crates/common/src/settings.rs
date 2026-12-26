@@ -1,8 +1,10 @@
 //! The settings file.
 
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
-use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::ser::to_document;
@@ -169,8 +171,8 @@ impl Settings {
     fn parse(text: &str) -> Result<Self, String> {
         // Notepad may put a byte order mark in front.
         let text = text.trim_start_matches('\u{feff}');
-        let settings: Self =
-            toml_edit::de::from_str(text).map_err(|e| e.to_string().trim().to_string())?;
+        let settings: Self = toml_edit::de::from_str(text)
+            .map_err(|e| mistake(text, e.span().unwrap_or_default(), e.message()))?;
         settings.check()?;
         Ok(settings)
     }
@@ -198,7 +200,7 @@ impl Settings {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Notepad before Windows 10 1809 needs the carriage returns.
-                fs::write(path, first_file()).map_err(|e| e.to_string())?;
+                replace(path, &first_file()).map_err(|e| e.to_string())?;
                 Ok(Self::default())
             }
             Err(e) => Err(e.to_string()),
@@ -215,7 +217,7 @@ impl Settings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => first_file(),
             Err(e) => return Err(e.to_string()),
         };
-        fs::write(path, self.merge(&text)?).map_err(|e| e.to_string())
+        replace(path, &self.merge(&text)?).map_err(|e| e.to_string())
     }
 
     fn merge(&self, text: &str) -> Result<String, String> {
@@ -251,6 +253,36 @@ impl Settings {
     }
 }
 
+/// Where the mistake is. The parser says what is wrong in English, so the user gets the line
+/// itself; only what a hotkey lacks is said in Russian.
+fn mistake(text: &str, place: Range<usize>, message: &str) -> String {
+    let before = text.get(..place.start).unwrap_or_default();
+    let number = before.matches('\n').count();
+    let line = text.lines().nth(number).unwrap_or_default().trim();
+    let mistake = format!("Строка {}: {line}", number + 1);
+    if message.starts_with(|first: char| first.is_ascii()) {
+        mistake
+    } else {
+        format!("{mistake} ({message})")
+    }
+}
+
+/// Puts a new file in the place of the old one. Written over it, a full disk or a power cut would
+/// leave nothing of either.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let written = File::create(&new)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +303,30 @@ mod tests {
         assert!(error("[hotkeys]\nrecord = \"Ctrl+Банан\"").contains("Банан"));
         assert!(error("[files]\nfolder = 'Клипы'").contains("files.folder"));
         assert!(error("[files]\nformat = \"avi\"").contains("avi"));
+
+        let text = "[replay]\r\nminutes = 5\r\n\r\n[video]\r\nfps = много\r\n";
+        assert_eq!(error(text), "Строка 5: fps = много");
+        assert_eq!(error("[replay]\nminuts = 5"), "Строка 2: minuts = 5");
+        assert_eq!(error("[replay\nminutes = 5"), "Строка 1: [replay");
+        assert_eq!(error("[video]\n'ы' = 1"), "Строка 2: 'ы' = 1");
+    }
+
+    #[test]
+    fn a_file_is_replaced_as_a_whole() {
+        let folder = std::env::temp_dir().join(format!("limerecord-save-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.toml");
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings, Settings::default());
+        settings.replay.minutes = 7.0;
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), Ok(settings.clone()));
+        // Where the new one cannot be written the old one stays.
+        fs::create_dir(folder.join("settings.new")).unwrap();
+        settings.replay.minutes = 8.0;
+        assert!(settings.save(&path).is_err());
+        assert_eq!(Settings::load(&path).unwrap().replay.minutes, 7.0);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

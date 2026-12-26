@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Настройки</title>
+<link rel="stylesheet" href="../tokens.css">
+<style>
+body{margin:0}
+a{color:#17181C}a:hover{color:#17181C}
+button,input,select,textarea{font:inherit;border-radius:0}
+button{cursor:pointer;white-space:nowrap}
+button:focus-visible,a:focus-visible,select:focus-visible,textarea:focus-visible,input:focus-visible{outline:3px solid #2F6FD6;outline-offset:2px}
+label:focus-within{outline:3px solid #2F6FD6;outline-offset:-3px}
+</style>
+</head>
+<body>
+<div style="box-sizing: border-box; width: 100%; background: #E3E6E9; color: #17181C; font-family: 'Golos Text', 'Segoe UI', sans-serif; font-size: 15px; line-height: 1.4; display: flex; flex-direction: column; ">
+<header style="background: #17181C; color: #FFFFFF; min-height: 64px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 0 24px; flex: none">
+<div style="display: flex; align-items: center; gap: 12px">
+<svg width="40" height="40" viewBox="0 0 64 64" aria-hidden="true" style="display: block; flex: none"><rect x="1" y="9" width="62" height="46" rx="4" fill="#3A3D45"></rect><rect x="6" y="13.0" width="52" height="2.4" fill="#FBFCFC"></rect><rect x="6" y="15.4" width="52" height="2.4" fill="#6FA3EE"></rect><rect x="6" y="17.8" width="52" height="2.4" fill="#F6C92F"></rect><rect x="6" y="20.2" width="52" height="2.4" fill="#F28F2B"></rect><rect x="6" y="22.6" width="52" height="2.4" fill="#4DB391"></rect><circle cx="19" cy="40" r="11" fill="#46960A"></circle><circle cx="19" cy="40" r="9.02" fill="#F0FAD7"></circle><circle cx="19" cy="40" r="7.48" fill="#A5DC28"></circle><path d="M19.00 32.08L19.00 47.92M25.86 36.04L12.14 43.96M25.86 43.96L12.14 36.04" stroke="#F0FAD7" stroke-width="1.43"></path><circle cx="45" cy="40" r="11" fill="#46960A"></circle><circle cx="45" cy="40" r="9.02" fill="#F0FAD7"></circle><circle cx="45" cy="40" r="7.48" fill="#A5DC28"></circle><path d="M45.00 32.08L45.00 47.92M51.86 36.04L38.14 43.96M51.86 43.96L38.14 36.04" stroke="#F0FAD7" stroke-width="1.43"></path></svg><span style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 30px; line-height: 1">LimeRecord</span>
+</div>
+<nav aria-label="Разделы" style="display: flex; align-self: flex-end">
+<a href="clips.html"  style="display: flex; align-items: center; height: 64px; padding: 0 20px; text-decoration: none; background: none; color: #FFFFFF">Клипы</a>
+<a href="settings.html" aria-current="page" style="display: flex; align-items: center; height: 64px; padding: 0 20px; text-decoration: none; background: #E3E6E9; color: #17181C; font-weight: 600">Настройки</a></nav>
+<div style="flex: 1 1 200px; display: flex; flex-direction: column; line-height: 1.3; text-align: right"><span>Откат наготове, 5 мин</span><span style="color: #C3C8D0; font-size: 14px">Игра: Туманный перевал</span>
+</div>
+<div style="display: flex; gap: 8px">
+<button type="button"  style="background: #2E3037; color: #FFFFFF; border: 0; padding: 0 16px; height: 44px; ">Сохранить откат</button>
+<button type="button"  style="background: #2E3037; color: #FFFFFF; border: 0; padding: 0 16px; height: 44px">Начать запись</button>
+</div>
+</header>
+<main style="box-sizing: border-box; width: 100%; max-width: 1080px; margin: 0 auto; padding: 32px 24px 32px">
+<h1 style="margin: 0 0 20px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 64px; line-height: 0.9">Настройки</h1>
+<div style="background: #FBFCFC">
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Откат</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Держать откат наготове</span><span style="display: block; color: #4E525B; font-size: 14px">Последние минуты можно сохранить в любой момент.</span></span></label>
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Длина, минут</div>
+<div role="group" aria-label="Длина отката в минутах" style="display: flex; flex-wrap: wrap; gap: 4px">
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">0,5</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">1</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">2</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">3</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">5</button>
+<button type="button" aria-pressed="true" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #17181C; color: #FFFFFF">10</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">15</button>
+<button type="button" aria-pressed="false" style="font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1; height: 64px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">20</button>
+</div>
+<div style="color: #4E525B; font-size: 14px; margin-top: 8px">Хранится на диске и занимает до 3,8 ГБ.</div>
+</div>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Клавиши</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<div style="display: flex; flex-wrap: wrap; gap: 24px 40px">
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Сохранить откат</div>
+<button type="button" style="height: 48px; border: 0; background: #17181C; color: #FFFFFF; padding: 0 20px; min-width: 200px; text-align: left; font-weight: 600">Ctrl+Shift+F10</button>
+</div>
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Начать и остановить запись</div>
+<button type="button" style="height: 48px; border: 0; background: #17181C; color: #FFFFFF; padding: 0 20px; min-width: 200px; text-align: left; font-weight: 600">Ctrl+Shift+F9</button>
+</div>
+</div>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Куда сохранять</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Папка для откатов и записей</div>
+<div style="display: flex; gap: 4px"><input type="text" aria-label="Папка для откатов и записей" value="D:&#92;Видео&#92;LimeRecord" style="flex: 1; min-width: 0; box-sizing: border-box; height: 44px; border: 0; border-bottom: 2px solid #737883; background: #E3E6E9; color: #17181C; padding: 0 12px">
+<button type="button" style="height: 44px; border: 0; background: #E3E6E9; color: #17181C; padding: 0 16px; font-weight: 600">Выбрать</button>
+</div>
+<div style="color: #4E525B; font-size: 14px; margin-top: 8px">Внутри у каждой игры своя папка. Клипы из прежней папки остаются в ней.</div>
+</div>
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Тип файла</div>
+<div role="group" aria-label="Тип файла" style="display: flex; flex-wrap: wrap; gap: 4px">
+<button type="button" aria-pressed="true" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #17181C; color: #FFFFFF">MP4</button>
+<button type="button" aria-pressed="false" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">MKV</button>
+</div>
+<div style="color: #4E525B; font-size: 14px; margin-top: 8px">MP4 открывается везде. Оборванная запись уцелеет и в MP4, и в MKV.</div>
+</div>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Видео</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Кадров в секунду</div>
+<div role="group" aria-label="Кадров в секунду" style="display: flex; flex-wrap: wrap; gap: 4px">
+<button type="button" aria-pressed="false" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">30</button>
+<button type="button" aria-pressed="true" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #17181C; color: #FFFFFF">60</button>
+<button type="button" aria-pressed="false" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">120</button>
+<button type="button" aria-pressed="false" style="height: 44px; min-width: 64px; border: 0; padding: 0 14px; background: #E3E6E9; color: #17181C">144</button>
+</div>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 24px 40px">
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Монитор</div><select aria-label="Монитор" style="height: 44px; border: 0; border-bottom: 2px solid #737883; background: #E3E6E9; color: #17181C; padding: 0 12px; min-width: 320px; max-width: 100%"><option>Главный</option><option>1: 1920×1080, 144 Гц</option></select>
+</div>
+<div>
+<div style="font-weight: 600; margin-bottom: 8px">Формат видео</div><select aria-label="Формат видео" style="height: 44px; border: 0; border-bottom: 2px solid #737883; background: #E3E6E9; color: #17181C; padding: 0 12px; min-width: 320px; max-width: 100%"><option>Подобрать по видеокарте</option><option>HEVC</option><option>H.264</option><option>AV1</option></select>
+<div style="color: #4E525B; font-size: 14px; margin-top: 8px">HEVC и AV1 при том же размере чётче, H.264 играет везде.</div>
+</div>
+</div>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Звук</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600"><span aria-hidden="true" style="display: inline-block; width: 14px; height: 14px; background: #F28F2B; margin-right: 8px; vertical-align: -1px"></span>Записывать микрофон</span><span style="display: block; color: #4E525B; font-size: 14px">Он идёт на отдельную дорожку, при отправке его можно убрать.</span></span></label>
+<div>
+<div style="font-weight: 600; margin-bottom: 8px"><span aria-hidden="true" style="display: inline-block; width: 14px; height: 14px; background: #F6C92F; margin-right: 8px; vertical-align: -1px"></span>Программы для голосового чата</div><textarea aria-label="Программы для голосового чата" rows="3" style="display: block; box-sizing: border-box; width: 100%; border: 0; border-bottom: 2px solid #737883; background: #E3E6E9; color: #17181C; padding: 12px; resize: vertical">Discord.exe&#10;Telegram.exe&#10;TeamSpeak.exe</textarea>
+<div style="color: #4E525B; font-size: 14px; margin-top: 8px">По одной на строке. Их звук идёт на свою дорожку.</div>
+</div>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Сигнал о сохранении</span><span style="display: block; color: #4E525B; font-size: 14px">В запись он не попадает.</span></span></label>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Игры</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<p style="margin: 0"><span aria-hidden="true" style="display: inline-block; width: 14px; height: 14px; background: #6FA3EE; margin-right: 8px; vertical-align: -1px"></span>Откат начинается с игры, у неё своя звуковая дорожка и своя папка. Игры на весь экран и игры из Steam, Epic Games и других магазинов отмечаются сами.</p>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px 24px">
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Туманный перевал</span><span style="display: block; color: #4E525B; font-size: 14px">tuman.exe</span></span></label>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Последний рейс</span><span style="display: block; color: #4E525B; font-size: 14px">lastrun.exe</span></span></label>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox"  style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Discord</span><span style="display: block; color: #4E525B; font-size: 14px">Discord.exe</span></span></label>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox"  style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Firefox</span><span style="display: block; color: #4E525B; font-size: 14px">firefox.exe</span></span></label>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox"  style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Проводник</span><span style="display: block; color: #4E525B; font-size: 14px">explorer.exe</span></span></label>
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox"  style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Steam</span><span style="display: block; color: #4E525B; font-size: 14px">steam.exe</span></span></label>
+</div>
+<p style="margin: 0; color: #4E525B; font-size: 14px">Отметь свою игру. Если её нет в списке, запусти её, и она появится.</p>
+</div>
+</section>
+<section style="display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 28px 32px; border-top: 4px solid #E3E6E9">
+<h2 style="margin: 0; flex: 0 0 220px; font-family: 'Sofia Sans Extra Condensed', 'Bahnschrift Condensed', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 34px; line-height: 1">Windows</h2>
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<label style="display: flex; gap: 12px; cursor: pointer; padding: 4px 0"><input type="checkbox" checked="checked" style="width: 20px; height: 20px; margin: 1px 0 0; accent-color: #17181C; flex: none"><span><span style="font-weight: 600">Запускать вместе с Windows</span><span style="display: block; color: #4E525B; font-size: 14px">Программа появится у часов без окна.</span></span></label>
+<div>
+<button type="button" style="height: 44px; border: 0; background: #E3E6E9; color: #17181C; padding: 0 16px">Открыть файл настроек</button>
+</div>
+</div>
+</section>
+</div>
+</main>
+<div style="position: sticky; bottom: 0; background: #17181C; color: #FFFFFF; padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px"><span>Изменения ещё не сохранены</span>
+<button type="button" style="height: 44px; border: 0; background: #C92C21; color: #FFFFFF; padding: 0 24px; font-weight: 600">Сохранить настройки</button>
+<button type="button" style="height: 44px; border: 0; background: #2E3037; color: #FFFFFF; padding: 0 16px">Вернуть как было</button>
+</div>
+</div>
+</body>
+</html>

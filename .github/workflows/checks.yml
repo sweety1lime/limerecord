@@ -35,6 +35,21 @@ jobs:
         run: if (-not (Test-Path deps\ffmpeg\bin)) { scripts\fetch-ffmpeg.ps1 }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Only a disk that is really full shows what Windows and FFmpeg say then.
+      - name: Small disk for the tests
+        shell: pwsh
+        run: |
+          $image = "$env:RUNNER_TEMP\small.vhdx"
+          @"
+          create vdisk file="$image" maximum=64 type=expandable
+          select vdisk file="$image"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick
+          assign letter=S
+          "@ | diskpart
+          if (-not (Test-Path S:\)) { exit 1 }
+          "LIMERECORD_SMALL_DISK=S:\" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
       - name: Pages of the window
         shell: bash

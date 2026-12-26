@@ -17,6 +17,7 @@ limerecord-engine = { path = "../engine" }
 windows = { version = "0.101.0", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Storage_FileSystem",

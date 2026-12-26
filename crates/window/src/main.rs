@@ -139,8 +139,10 @@ fn main() {
                 .title("LimeRecord")
                 .inner_size(1180.0, 760.0)
                 .min_inner_size(720.0, 520.0)
+                // For the title bar alone: it goes with the black header under it.
                 .theme(Some(tauri::Theme::Dark))
-                .background_color(tauri::window::Color(15, 19, 12, 255))
+                // --plastic of the page, or the window would flash before it has loaded.
+                .background_color(tauri::window::Color(227, 230, 233, 255))
                 .visible(!is_hidden())
                 .focused(!is_hidden())
                 .skip_taskbar(is_hidden())

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="328" height="628" viewBox="0 0 328 628">
+<rect width="328" height="628" fill="#E3E6E9"/>
+<g transform="translate(27.742 145.742) scale(4.258)">
+<rect x="1" y="9" width="62" height="46" rx="4" fill="#17181C"/>
+<rect x="6" y="13" width="52" height="3.6" fill="#FBFCFC"/>
+<rect x="6" y="15.4" width="52" height="3.6" fill="#6FA3EE"/>
+<rect x="6" y="17.8" width="52" height="3.6" fill="#F6C92F"/>
+<rect x="6" y="20.2" width="52" height="3.6" fill="#F28F2B"/>
+<rect x="6" y="22.6" width="52" height="2.4" fill="#4DB391"/>
+<g transform="translate(19 40) scale(11)"><circle r="1" fill="#46960A"/><circle r=".82" fill="#F0FAD7"/><circle r=".68" fill="#A5DC28"/><path d="M0-.72V.72M.624-.36L-.624.36M.624.36L-.624-.36" stroke="#F0FAD7" stroke-width=".13"/></g>
+<g transform="translate(45 40) scale(11)"><circle r="1" fill="#46960A"/><circle r=".82" fill="#F0FAD7"/><circle r=".68" fill="#A5DC28"/><path d="M0-.72V.72M.624-.36L-.624.36M.624.36L-.624-.36" stroke="#F0FAD7" stroke-width=".13"/></g>
+</g>
+<rect y="564" width="328" height="16" fill="#6FA3EE"/>
+<rect y="580" width="328" height="16" fill="#F6C92F"/>
+<rect y="596" width="328" height="16" fill="#F28F2B"/>
+<rect y="612" width="328" height="16" fill="#4DB391"/>
+</svg>

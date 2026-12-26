@@ -3,18 +3,20 @@
 //! One thread takes in the packets of all streams. A recording is written as they come. A replay
 //! is written by a thread of its own, so that gigabytes of it do not hold up anything else.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::encode::Packet;
 use crate::mux::{Muxer, Stream};
 use crate::replay::{Clip, ReplayBuffer, ReplayConfig};
-use crate::{Error, Result};
+use crate::{Error, Result, disk, priority};
 
 /// Sound arrives a quarter of a second after the picture. A file is completed without it when the
 /// picture is this far ahead.
@@ -24,6 +26,10 @@ const STANDSTILL: Duration = Duration::from_secs(5);
 
 /// Encoders send a picture at most this many pictures late.
 const REORDERED: i64 = 8;
+
+/// What a replay needs on the disk beyond its packets: room for the index, and for whatever else
+/// is being written at the same time.
+const SPARE: u64 = 64 << 20;
 
 pub(crate) enum Message {
     Packet(usize, Packet),
@@ -45,12 +51,15 @@ pub(crate) enum Message {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SavedFile {
     pub path: PathBuf,
     pub length: Duration,
     /// Size of the video stream alone.
     pub video_bytes: u64,
+    /// Why it is shorter than it should be: a recording had to end before it was told to, or a
+    /// replay to begin later. The rest is in the file.
+    pub cut: Option<Error>,
 }
 
 /// A file that is being completed in the background.
@@ -58,7 +67,7 @@ pub struct Saving(pub(crate) Receiver<Result<SavedFile>>);
 
 impl Saving {
     pub fn wait(self) -> Result<SavedFile> {
-        self.0.recv().unwrap_or_else(|_| Err(gone()))
+        self.0.recv().unwrap_or(Err(Error::Stopped))
     }
 
     /// The outcome, or `None` while the file is still being written. Gives it only once.
@@ -66,7 +75,7 @@ impl Saving {
         match self.0.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(gone())),
+            Err(TryRecvError::Disconnected) => Some(Err(Error::Stopped)),
         }
     }
 }
@@ -80,7 +89,9 @@ pub struct Rest {
 }
 
 impl Rest {
-    pub(crate) fn new(buffer: ReplayBuffer, started: Instant, ended: Instant) -> Self {
+    pub(crate) fn new(buffer: ReplayBuffer, started: Instant) -> Self {
+        // Not the present: the computer may have slept since the last picture.
+        let ended = started + buffer.streams()[0].duration(buffer.end());
         Self {
             buffer,
             started,
@@ -110,7 +121,7 @@ impl Rest {
 
     fn write(&self, path: &Path, since: Option<Instant>) -> Result<SavedFile> {
         let (streams, from) = (self.buffer.streams(), self.ticks(since));
-        let clip = self.buffer.clip(from, from).ok_or_else(nothing_yet)?;
+        let clip = self.buffer.clip(from, from).ok_or(Error::NothingYet)?;
         let end = End::new(streams, self.ended - self.started);
         let saved = write_replay(streams, path, &end, clip)?;
         // Among other files it belongs where it ended, not where it was saved.
@@ -127,24 +138,20 @@ impl Rest {
     }
 }
 
-pub(crate) fn gone() -> Error {
-    Error::Unsupported("the recorder has stopped".into())
-}
-
 /// What has gone wrong with the files while the session itself goes on.
 #[derive(Default)]
 pub(crate) struct Trouble {
     /// The current recording has broken off.
     pub recording: AtomicBool,
-    /// The replay cannot be kept on disk.
-    pub replay: AtomicBool,
+    /// Why the replay could not be kept on disk at some point.
+    pub replay: OnceLock<Error>,
 }
 
 /// What is left when the session ends.
+#[derive(Default)]
 pub(crate) struct Ending {
     /// The recording that was still running.
     pub recording: Option<Result<SavedFile>>,
-    pub replay_error: Option<Error>,
     /// The last minutes, if it was to keep them.
     pub replay: Option<ReplayBuffer>,
 }
@@ -164,7 +171,7 @@ struct Writer {
 impl Writer {
     fn new(streams: &Arc<[Stream]>, path: &Path) -> Result<Self> {
         Ok(Self {
-            muxer: Muxer::create(path, streams)?,
+            muxer: Muxer::create(path, streams).map_err(|e| diagnose(path, e))?,
             streams: Arc::clone(streams),
             path: path.into(),
             start: Vec::new(),
@@ -196,6 +203,13 @@ impl Writer {
         raw.dts < end.at[0] || raw.pts < shown
     }
 
+    /// Whether there is a picture to this sound.
+    fn is_shown(&self, stream: usize, packet: &Packet) -> bool {
+        let video = &self.streams[0];
+        let end = self.start.first().map_or(0, |start| start + self.end);
+        packet.view().pts < self.streams[stream].convert(end, video)
+    }
+
     /// Writes a packet unless it lies before the beginning.
     fn write(&mut self, stream: usize, mut packet: Packet) -> Result<()> {
         let Some(start) = self.start.get(stream) else {
@@ -218,20 +232,39 @@ impl Writer {
     }
 
     fn finish(self) -> Result<SavedFile> {
+        let finished = self.muxer.finish();
         if self.start.is_empty() {
-            return Err(nothing_yet());
+            let _ = fs::remove_file(&self.path);
+            return Err(Error::NothingYet);
         }
-        self.muxer.finish()?;
         Ok(SavedFile {
             path: self.path,
             length: self.streams[0].duration(self.end),
             video_bytes: self.video_bytes,
+            cut: finished.err(),
         })
     }
 }
 
-fn nothing_yet() -> Error {
-    Error::Unsupported("there is no picture to save yet".into())
+/// Fails if a file that is to lie at `path` finds less than `needed` bytes on the disk.
+fn check_room(path: &Path, needed: u64) -> Result<()> {
+    disk::check(folder_of(path), needed)
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+/// What is really wrong when FFmpeg cannot write a file. It takes a disk that has been pulled out
+/// for an invalid argument, and a folder that Windows protects for a missing one.
+fn diagnose(path: &Path, error: Error) -> Error {
+    match fs::metadata(folder_of(path)) {
+        Err(gone) => gone.into(),
+        Ok(_) if error.file_trouble() == Some(ErrorKind::NotFound) => {
+            io::Error::from(ErrorKind::PermissionDenied).into()
+        }
+        Ok(_) => error,
+    }
 }
 
 /// The last moment of a file, in the time base of each stream.
@@ -261,6 +294,9 @@ impl End {
 
 struct Recording {
     writer: Writer,
+    /// Sound that waits for its picture. When the computer falls asleep it does so in vain, and the
+    /// file ends with the last picture.
+    sound: VecDeque<(usize, Packet)>,
     /// Set once it has been told to stop.
     end: Option<(End, Sender<Result<SavedFile>>)>,
     /// Why it broke off.
@@ -269,6 +305,19 @@ struct Recording {
 
 impl Recording {
     fn write(&mut self, stream: usize, packet: Packet) {
+        if stream == 0 {
+            self.pass(stream, packet);
+        } else {
+            self.sound.push_back((stream, packet));
+        }
+        while let Some((stream, packet)) = self.sound.pop_front_if(|(stream, packet)| {
+            self.end.is_some() || self.writer.is_shown(*stream, packet)
+        }) {
+            self.pass(stream, packet);
+        }
+    }
+
+    fn pass(&mut self, stream: usize, packet: Packet) {
         let wanted = match &self.end {
             Some((end, _)) => self.writer.wants(stream, &packet, end),
             None => true,
@@ -280,8 +329,11 @@ impl Recording {
 
     fn finish(self) -> Result<SavedFile> {
         // After an error the file is still completed as far as possible.
-        let saved = self.writer.finish();
-        self.error.map_or(saved, Err)
+        let mut saved = self.writer.finish()?;
+        // The first error tells the most.
+        let cut = self.error.or(saved.cut);
+        saved.cut = cut.map(|e| diagnose(&saved.path, e));
+        Ok(saved)
     }
 }
 
@@ -344,8 +396,10 @@ impl Output {
             let broken = |r: &Recording| r.end.is_none() && r.error.is_some();
             let recording = self.recordings.iter().any(broken);
             self.trouble.recording.store(recording, Ordering::Relaxed);
-            let replay = self.buffer.error.is_some();
-            self.trouble.replay.store(replay, Ordering::Relaxed);
+            if let Some(e) = self.buffer.error.take() {
+                // Only the first one is kept.
+                let _ = self.trouble.replay.set(e);
+            }
         }
         self.complete(true);
         for thread in self.saving {
@@ -353,7 +407,6 @@ impl Output {
         }
         Ending {
             recording: self.recordings.pop().map(Recording::finish),
-            replay_error: self.buffer.error.take(),
             replay: self.replay.is_some().then_some(self.buffer),
         }
     }
@@ -366,6 +419,9 @@ impl Output {
             raw.pts + raw.duration
         };
         self.buffer.push(stream, &packet);
+        if stream == 0 && packet.is_key() {
+            self.look_for_room();
+        }
         for recording in &mut self.recordings {
             if recording.writer.start.is_empty() {
                 // From the buffer rather than directly, for the sound that came before.
@@ -376,12 +432,23 @@ impl Output {
         }
     }
 
+    /// Lets a recording end while there is still room to complete it.
+    fn look_for_room(&mut self) {
+        for recording in &mut self.recordings {
+            if recording.end.is_none() && recording.error.is_none() {
+                recording.error = check_room(&recording.writer.path, disk::RESERVE).err();
+            }
+        }
+    }
+
     fn start_recording(&mut self, path: &Path) -> Result<()> {
         if self.recordings.iter().any(|r| r.end.is_none()) {
             return Err(Error::Unsupported("a recording is already running".into()));
         }
+        check_room(path, disk::RESERVE)?;
         let mut recording = Recording {
             writer: Writer::new(self.buffer.streams(), path)?,
+            sound: VecDeque::new(),
             end: None,
             error: None,
         };
@@ -443,7 +510,7 @@ impl Output {
             let reply = replay.reply.clone();
             let thread = thread::Builder::new().name("replay".into()).spawn(move || {
                 let result = clip
-                    .ok_or_else(nothing_yet)
+                    .ok_or(Error::NothingYet)
                     .and_then(|clip| write_replay(&streams, &replay.path, &replay.end, clip));
                 let _ = replay.reply.send(result);
             });
@@ -465,7 +532,10 @@ fn begin(recording: &mut Recording, buffer: &ReplayBuffer) {
     };
     recording.writer.begin(clip.start);
     for segment in clip.segments {
-        let read = segment.read(|stream, packet| recording.writer.write(stream, packet));
+        let read = segment.read(|stream, packet| {
+            recording.write(stream, packet);
+            Ok(())
+        });
         if let Err(e) = read {
             recording.error = Some(e);
             return;
@@ -473,7 +543,24 @@ fn begin(recording: &mut Recording, buffer: &ReplayBuffer) {
     }
 }
 
-fn write_replay(streams: &Arc<[Stream]>, path: &Path, end: &End, clip: Clip) -> Result<SavedFile> {
+fn write_replay(
+    streams: &Arc<[Stream]>,
+    path: &Path,
+    end: &End,
+    mut clip: Clip,
+) -> Result<SavedFile> {
+    // It has a thread of its own wherever it is called from.
+    priority::step_back();
+    // The latest moments are what the user has just seen, so where not everything fits they are
+    // what is kept.
+    let mut cut = None;
+    if let Err(e) = check_room(path, clip.size() + SPARE) {
+        let free = disk::free(folder_of(path)).unwrap_or(0);
+        if !clip.shorten(free.saturating_sub(SPARE)) {
+            return Err(e);
+        }
+        cut = Some(e);
+    }
     let mut writer = Writer::new(streams, path)?;
     writer.begin(clip.start);
     let written = clip.segments.into_iter().try_for_each(|segment| {
@@ -485,21 +572,25 @@ fn write_replay(streams: &Arc<[Stream]>, path: &Path, end: &End, clip: Clip) -> 
         })
     });
     let result = match written {
-        Ok(()) => writer.finish(),
+        Ok(()) => writer.finish().and_then(|saved| match saved.cut {
+            Some(e) => Err(e),
+            None => Ok(SavedFile { cut, ..saved }),
+        }),
         Err(e) => {
             drop(writer);
             Err(e)
         }
     };
-    if result.is_err() {
+    result.map_err(|e| {
+        let e = diagnose(path, e);
         // Half a replay is of no use, and on a full disk it is in the way.
         let _ = fs::remove_file(path);
-    }
-    result
+        e
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc::{SyncSender, sync_channel};
     use std::{env, process, ptr};
 
@@ -507,18 +598,68 @@ mod tests {
 
     use super::*;
     use crate::aac::AudioEncoder;
+    use crate::disk::tests::pretend;
     use crate::encode::{Codec, c_string};
     use crate::error::check;
 
-    const FPS: i64 = 10;
+    pub const FPS: i64 = 10;
     /// About two seconds, as in real recordings, and a multiple of three because every third
     /// picture is no B-frame.
-    const KEYFRAMES: i64 = 21;
+    pub const KEYFRAMES: i64 = 21;
+
+    /// An encoder of small pictures that every computer has.
+    pub fn picture_encoder() -> Codec {
+        Codec::open("mpeg4", |context| {
+            (context.width, context.height) = (64, 64);
+            context.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P;
+            context.time_base = ff::AVRational {
+                num: 1,
+                den: FPS as i32,
+            };
+            context.framerate = ff::AVRational {
+                num: FPS as i32,
+                den: 1,
+            };
+            context.gop_size = KEYFRAMES as i32;
+            context.max_b_frames = 2;
+            context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Something to encode.
+    pub struct Picture(*mut ff::AVFrame);
+
+    impl Picture {
+        pub fn new() -> Self {
+            unsafe {
+                let frame = ff::av_frame_alloc();
+                (*frame).width = 64;
+                (*frame).height = 64;
+                (*frame).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P.0;
+                check("av_frame_get_buffer", ff::av_frame_get_buffer(frame, 0)).unwrap();
+                Self(frame)
+            }
+        }
+
+        /// The picture with this number.
+        pub fn at(&mut self, number: i64) -> *const ff::AVFrame {
+            unsafe { (*self.0).pts = number };
+            self.0
+        }
+    }
+
+    impl Drop for Picture {
+        fn drop(&mut self) {
+            unsafe { ff::av_frame_free(&mut self.0) };
+        }
+    }
 
     /// A session of small pictures and one sound track that arrives late, as in real ones.
     struct Session {
         video: Codec,
-        frame: *mut ff::AVFrame,
+        picture: Picture,
         audio: AudioEncoder,
         messages: SyncSender<Message>,
         output: JoinHandle<Ending>,
@@ -529,23 +670,7 @@ mod tests {
 
     impl Session {
         fn new(replay: Option<ReplayConfig>) -> Self {
-            let video = Codec::open("mpeg4", |context| {
-                (context.width, context.height) = (64, 64);
-                context.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P;
-                context.time_base = ff::AVRational {
-                    num: 1,
-                    den: FPS as i32,
-                };
-                context.framerate = ff::AVRational {
-                    num: FPS as i32,
-                    den: 1,
-                };
-                context.gop_size = KEYFRAMES as i32;
-                context.max_b_frames = 2;
-                context.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-                Ok(())
-            })
-            .unwrap();
+            let video = picture_encoder();
             let audio = AudioEncoder::new().unwrap();
             let streams = vec![
                 Stream::new(&video, None, true).unwrap(),
@@ -554,17 +679,9 @@ mod tests {
             let output = Output::new(streams, replay).unwrap();
             let trouble = output.trouble();
             let (messages, receiver) = sync_channel(100);
-            let frame = unsafe {
-                let frame = ff::av_frame_alloc();
-                (*frame).width = 64;
-                (*frame).height = 64;
-                (*frame).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P.0;
-                check("av_frame_get_buffer", ff::av_frame_get_buffer(frame, 0)).unwrap();
-                frame
-            };
             Self {
                 video,
-                frame,
+                picture: Picture::new(),
                 audio,
                 messages,
                 output: thread::spawn(move || output.run(receiver)),
@@ -577,23 +694,27 @@ mod tests {
         /// Goes on until second `end`; the sound stays 0.3 s behind.
         fn play(&mut self, end: i64) {
             while self.shown < end * FPS {
-                unsafe { (*self.frame).pts = self.shown };
-                self.video.send(self.frame).unwrap();
+                self.video.send(self.picture.at(self.shown)).unwrap();
                 while let Some(packet) = self.video.receive().unwrap() {
                     self.messages.send(Message::Packet(0, packet)).unwrap();
                 }
                 self.shown += 1;
-                let sound = (self.shown - 3) * 48_000 / FPS;
-                if sound > self.heard {
-                    let samples = vec![0.1; (sound - self.heard) as usize * 2];
-                    self.audio
-                        .encode(&samples, |packet| {
-                            self.messages.send(Message::Packet(1, packet)).unwrap();
-                            Ok(())
-                        })
-                        .unwrap();
-                    self.heard = sound;
-                }
+                self.hear(self.shown - 3);
+            }
+        }
+
+        /// Sends the sound up to picture `end`.
+        fn hear(&mut self, end: i64) {
+            let sound = end * 48_000 / FPS;
+            if sound > self.heard {
+                let samples = vec![0.1; (sound - self.heard) as usize * 2];
+                self.audio
+                    .encode(&samples, |packet| {
+                        self.messages.send(Message::Packet(1, packet)).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                self.heard = sound;
             }
         }
 
@@ -637,8 +758,29 @@ mod tests {
             Duration::from_millis((self.shown * 1000 / FPS) as u64)
         }
 
+        /// Whether the recording that runs has broken off.
+        fn is_broken(&self) -> bool {
+            // Everything is carried out in order, so a command that is refused waits for all that
+            // came before it. The flag is set after each of them, hence the second one.
+            for _ in 0..2 {
+                assert!(self.start_recording(Path::new("one at a time")).is_err());
+            }
+            self.trouble.recording.load(Ordering::Relaxed)
+        }
+
         fn finish(mut self) -> Ending {
-            unsafe { ff::av_frame_free(&mut self.frame) };
+            self.hear(self.shown);
+            // Both encoders still hold something back.
+            self.video.end().unwrap();
+            while let Some(packet) = self.video.receive().unwrap() {
+                self.messages.send(Message::Packet(0, packet)).unwrap();
+            }
+            self.audio
+                .finish(|packet| {
+                    self.messages.send(Message::Packet(1, packet)).unwrap();
+                    Ok(())
+                })
+                .unwrap();
             drop(self.messages);
             self.output.join().unwrap()
         }
@@ -646,7 +788,7 @@ mod tests {
 
     /// First and last moment of each stream in seconds, whether the video begins with a keyframe,
     /// and its number of pictures.
-    fn inspect(path: &Path) -> ([(f64, f64); 2], bool, usize) {
+    pub fn inspect(path: &Path) -> ([(f64, f64); 2], bool, usize) {
         let mut pictures = 0;
         let mut spans = [(f64::MAX, f64::MIN); 2];
         let mut first_key = None;
@@ -679,10 +821,10 @@ mod tests {
     }
 
     /// An empty directory that is removed at the end.
-    struct Folder(PathBuf);
+    pub struct Folder(pub PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let path = env::temp_dir().join(format!("limerecord-{name}-{}", process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -774,7 +916,8 @@ mod tests {
         assert_clip(&path, 200, 1500);
         // 135 seconds, and up to two segments more at either end.
         assert!((64..=68).contains(&files()), "{} files", files());
-        assert!(session.finish().replay_error.is_none());
+        assert!(session.trouble.replay.get().is_none());
+        session.finish();
         assert_eq!(files(), 0);
     }
 
@@ -787,11 +930,10 @@ mod tests {
             directory: directory.clone(),
         };
         let mut session = Session::new(Some(config.clone()));
-        session.play(21);
-        // The encoder here still has the last pictures.
+        session.play(20);
         let started = Instant::now();
         let at = |seconds| started + Duration::from_secs(seconds);
-        let mut rest = Rest::new(session.finish().replay.unwrap(), started, at(20));
+        let mut rest = Rest::new(session.finish().replay.unwrap(), started);
 
         let mut next = Session::new(Some(config));
         next.play(10);
@@ -800,14 +942,15 @@ mod tests {
         let path = folder.0.join("a.mp4");
         rest.save(&path, Some(at(5))).unwrap().wait().unwrap();
         assert_clip(&path, 63, 200);
-        assert!(next.finish().replay_error.is_none());
+        assert!(next.trouble.replay.get().is_none());
+        next.finish();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 
         let nothing = Session::new(Some(ReplayConfig {
             length: Duration::from_secs(5),
             directory,
         }));
-        let mut rest = Rest::new(nothing.finish().replay.unwrap(), started, at(20));
+        let mut rest = Rest::new(nothing.finish().replay.unwrap(), started);
         assert_eq!(rest.trim(None), Duration::ZERO);
         assert!(Session::new(None).finish().replay.is_none());
     }
@@ -827,8 +970,210 @@ mod tests {
         session.play(22);
         saving.wait().unwrap();
         assert_clip(&path, 0, 200);
-        assert!(session.trouble.replay.load(Ordering::Relaxed));
-        assert!(session.finish().replay_error.is_some());
+        assert!(session.trouble.replay.get().is_some());
+    }
+
+    #[test]
+    fn a_recording_ends_with_its_last_picture() {
+        let folder = Folder::new("asleep");
+        for name in ["a.mp4", "a.mkv"] {
+            let path = folder.0.join(name);
+            let mut session = Session::new(None);
+            session.play(5);
+            session.start_recording(&path).unwrap();
+            session.play(12);
+            // After a sleep the sound makes up for the time in between, and no picture follows.
+            session.hear(40 * FPS);
+            let saved = session.finish().recording.unwrap().unwrap();
+            assert!(saved.cut.is_none(), "{saved:?}");
+            assert_clip(&path, 5 * FPS - 1, 12 * FPS);
+        }
+    }
+
+    #[test]
+    fn a_recording_ends_before_the_disk_is_full() {
+        let folder = Folder::new("ends");
+        let mut session = Session::new(None);
+        for name in ["a.mp4", "a.mkv"] {
+            let path = folder.0.join(name);
+            pretend(&folder.0, disk::RESERVE);
+            let from = session.shown;
+            session.play(from / FPS + 5);
+            session.start_recording(&path).unwrap();
+            session.play(from / FPS + 10);
+            assert!(!session.is_broken());
+            pretend(&folder.0, disk::RESERVE - 1);
+            session.play(from / FPS + 15);
+            assert!(session.is_broken());
+            let saving = session.stop_recording();
+            session.play(from / FPS + 18);
+            let saved = saving.wait().unwrap();
+            assert!(matches!(saved.cut, Some(Error::NoRoom { .. })), "{saved:?}");
+            assert!((4..=8).contains(&saved.length.as_secs()), "{saved:?}");
+            let (_, key, pictures) = inspect(&path);
+            assert!(key && pictures >= 4 * FPS as usize, "{pictures}");
+        }
+    }
+
+    #[test]
+    fn without_room_no_file_is_begun() {
+        let folder = Folder::new("no-room");
+        let (clips, buffer) = (folder.0.join("clips"), folder.0.join("buffer"));
+        for folder in [&clips, &buffer] {
+            fs::create_dir_all(folder).unwrap();
+            pretend(folder, SPARE);
+        }
+        let mut session = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(130),
+            directory: buffer.clone(),
+        }));
+        session.play(5);
+        let no_room = |e: &Error| matches!(e, Error::NoRoom { .. });
+        assert!(no_room(
+            &session.start_recording(&clips.join("a.mp4")).unwrap_err()
+        ));
+        let saving = session.save_replay(&clips.join("a.mp4"));
+        session.play(8);
+        assert!(no_room(&saving.wait().unwrap_err()));
+        // The replay stays in memory instead.
+        assert!(no_room(session.trouble.replay.get().unwrap()));
+        for folder in [&clips, &buffer] {
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        }
+        // Once there is some again it can still be saved.
+        pretend(&clips, SPARE + (1 << 20));
+        let path = clips.join("a.mp4");
+        let saving = session.save_replay(&path);
+        session.play(11);
+        saving.wait().unwrap();
+        assert_clip(&path, 0, 80);
+    }
+
+    #[test]
+    fn a_replay_that_does_not_fit_keeps_its_end() {
+        let folder = Folder::new("fits");
+        let mut session = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(60),
+            directory: folder.0.join("unused"),
+        }));
+        session.play(20);
+        let mut save = |name: &str, free: u64| {
+            pretend(&folder.0, free);
+            let path = folder.0.join(name);
+            let saving = session.save_replay(&path);
+            session.play(session.shown / FPS + 2);
+            (saving.wait().unwrap(), path)
+        };
+        let (whole, path) = save("whole.mp4", u64::MAX);
+        assert!(whole.cut.is_none());
+        assert_clip(&path, 0, 200);
+        let size = fs::metadata(&path).unwrap().len();
+        let (part, path) = save("part.mp4", SPARE + size / 2);
+        assert!(matches!(part.cut, Some(Error::NoRoom { .. })), "{part:?}");
+        assert!((5..=11).contains(&part.length.as_secs()), "{part:?}");
+        assert!(fs::metadata(&path).unwrap().len() < size * 6 / 10);
+        // It ends where it was asked to, or with the group of three that is shown then.
+        let pictures = part.length.as_millis() as i64 * FPS / 1000;
+        assert_clip(&path, 220 - pictures + 3, 220);
+    }
+
+    #[test]
+    fn a_long_replay_gets_shorter_where_the_disk_has_no_room() {
+        let folder = Folder::new("shorter");
+        let directory = folder.0.join("buffer");
+        let mut session = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(130),
+            directory: directory.clone(),
+        }));
+        let files = || fs::read_dir(&directory).unwrap().count();
+        let mut play = |free: u64, end: i64| {
+            pretend(&directory, free);
+            session.play(end);
+            // Waits until everything has been carried out.
+            let saving = session.save_replay(&folder.0.join("wait.mp4"));
+            session.play(end + 2);
+            saving.wait().unwrap().length.as_secs()
+        };
+        assert!(play(u64::MAX, 40) >= 39);
+        assert!(files() >= 18);
+        // Less than a replay may use, but enough for a recording: the oldest make room.
+        let length = play(2 * disk::RESERVE - 1, 60);
+        assert!(length <= 6, "{length} s");
+        assert!((1..=3).contains(&files()), "{} files", files());
+        // Less than anything may use: the memory takes over.
+        let length = play(disk::RESERVE - 1, 80);
+        assert!((18..=26).contains(&length), "{length} s");
+        assert_eq!(files(), 0);
+        // With room again it grows on the disk.
+        let length = play(u64::MAX, 100);
+        assert!((38..=46).contains(&length), "{length} s");
+        assert!((8..=12).contains(&files()), "{} files", files());
+        let error = session.trouble.replay.get().unwrap();
+        assert!(matches!(error, Error::NoRoom { .. }), "{error}");
+    }
+
+    /// The checks on GitHub make a disk of a few megabytes for this and name it in
+    /// `LIMERECORD_SMALL_DISK`. Elsewhere there is nothing to fill up.
+    #[test]
+    fn a_disk_that_is_really_full_costs_little() {
+        let Some(disk) = env::var_os("LIMERECORD_SMALL_DISK").map(PathBuf::from) else {
+            return;
+        };
+        let is_full = |e: &Error| e.file_trouble() == Some(ErrorKind::StorageFull);
+        let buffer = disk.join("buffer");
+        // The disk itself is to say when it is full.
+        pretend(&disk, u64::MAX);
+        pretend(&buffer, u64::MAX);
+        let mut session = Session::new(Some(ReplayConfig {
+            length: Duration::from_secs(130),
+            directory: buffer,
+        }));
+        session.play(6);
+        assert!(session.trouble.replay.get().is_none());
+        for name in ["a.mp4", "a.mkv"] {
+            let path = disk.join(name);
+            let from = session.shown / FPS;
+            session.start_recording(&path).unwrap();
+            session.play(from + 6);
+            let ballast = disk.join("ballast");
+            fill(&ballast);
+            // By then the file has long outgrown the clusters it had.
+            session.play(from + 60);
+            assert!(session.is_broken());
+            let saving = session.stop_recording();
+            let lost = session.save_replay(&disk.join("replay.mp4"));
+            session.play(from + 63);
+            let saved = saving.wait().unwrap();
+            assert!(is_full(saved.cut.as_ref().unwrap()), "{saved:?}");
+            let (_, key, pictures) = inspect(&path);
+            assert!(key && pictures >= 4 * FPS as usize, "{pictures}");
+            let error = lost.wait().unwrap_err();
+            assert!(is_full(&error), "{error}");
+            assert!(!disk.join("replay.mp4").exists());
+            assert!(is_full(session.trouble.replay.get().unwrap()));
+            fs::remove_file(ballast).unwrap();
+            fs::remove_file(path).unwrap();
+        }
+        // With room again, everything works as before.
+        let path = disk.join("after.mp4");
+        let from = session.shown;
+        let saving = session.save_replay_since(&path, from - 5 * FPS);
+        session.play(from / FPS + 3);
+        saving.wait().unwrap();
+        session.finish();
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Takes the last byte of a disk.
+    fn fill(ballast: &Path) {
+        let file = File::create(ballast).unwrap();
+        let mut size = 0;
+        for step in (12..30).rev().map(|power| 1u64 << power) {
+            while file.set_len(size + step).is_ok() {
+                size += step;
+            }
+        }
+        assert!(size > 0);
     }
 
     #[test]
@@ -878,19 +1223,16 @@ mod tests {
         let folder = Folder::new("broken");
         let path = folder.0.join("a.mp4");
         let mut session = Session::new(None);
-        // Commands are carried out in order, so this waits for everything before it.
-        let broken = |session: &Session| {
-            let _ = session.start_recording(&folder.0.join("other.mp4"));
-            session.trouble.recording.load(Ordering::Relaxed)
-        };
         session.play(5);
         session.start_recording(&path).unwrap();
         session.play(8);
-        assert!(!broken(&session));
+        assert!(!session.is_broken());
         // The file refuses a picture from the past.
         let mut packet = loop {
-            unsafe { (*session.frame).pts = session.shown };
-            session.video.send(session.frame).unwrap();
+            session
+                .video
+                .send(session.picture.at(session.shown))
+                .unwrap();
             session.shown += 1;
             if let Some(packet) = session.video.receive().unwrap() {
                 break packet;
@@ -898,12 +1240,11 @@ mod tests {
         };
         packet.raw().dts -= 20;
         session.messages.send(Message::Packet(0, packet)).unwrap();
-        // The flag follows the command after the one that broke it.
-        let _ = broken(&session);
-        assert!(broken(&session));
+        assert!(session.is_broken());
         let saving = session.stop_recording();
         session.play(12);
-        assert!(saving.wait().is_err());
+        let saved = saving.wait().unwrap();
+        assert!(matches!(saved.cut, Some(Error::Ffmpeg { .. })), "{saved:?}");
         // What came before the failure is in the file all the same.
         assert!(inspect(&path).2 >= 30);
         assert!(!session.trouble.recording.load(Ordering::Relaxed));

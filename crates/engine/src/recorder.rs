@@ -24,9 +24,9 @@ use crate::encode::{
     EncoderChoice, EncoderConfig, EncoderFrame, FramePool, VideoEncoder, default_encoders,
 };
 use crate::mux::Stream;
-use crate::output::{self, Ending, Message, Output, Rest, SavedFile, Saving, Trouble};
+use crate::output::{Ending, Message, Output, Rest, SavedFile, Saving, Trouble};
 use crate::pacing::FrameClock;
-use crate::priority::RealtimeThread;
+use crate::priority::{RaisedProcess, RealtimeThread};
 use crate::replay::ReplayConfig;
 use crate::{Error, Result, audio};
 
@@ -35,6 +35,9 @@ use crate::{Error, Result, audio};
 const PACKET_QUEUE: usize = 3000;
 /// The stream of the video; the sound tracks follow in the order of [`TRACKS`].
 const VIDEO: usize = 0;
+/// A capture that has stood still for this long ends the session: the computer has slept. Nothing
+/// is known about the time in between, and what follows belongs into a file of its own.
+const STANDSTILL: Duration = Duration::from_secs(10);
 
 pub struct RecorderConfig {
     pub display: Display,
@@ -65,6 +68,7 @@ pub struct Recorder {
     pub height: u32,
     /// Whether Windows let the process run its GPU work ahead of the game's.
     pub gpu_priority: bool,
+    _priority: RaisedProcess,
 }
 
 struct Threads {
@@ -98,14 +102,21 @@ pub struct Session {
     pub capture: CaptureStats,
     /// `None` without sound.
     pub audio: Option<AudioStats>,
-    /// The recording that was running at the end.
+}
+
+/// What a recorder leaves behind.
+pub struct Finished {
+    /// How it went, or what ended it.
+    pub session: Result<Session>,
+    /// The recording that was still running. It holds everything up to the end, whatever that was.
     pub recording: Option<Result<SavedFile>>,
-    /// Why the replay could not be kept on disk. It was then shorter than asked for.
-    pub replay_error: Option<Error>,
+    /// The last minutes, if it was to keep them.
+    pub rest: Option<Rest>,
 }
 
 impl Recorder {
     pub fn start(config: RecorderConfig) -> Result<Self> {
+        let priority = RaisedProcess::enter();
         let gpu = Gpu::new(&config.display.adapter)?;
         let gpu_priority = gpu.raise_priority();
         let duplication = Duplication::new(&config.display, &gpu.device)?;
@@ -114,12 +125,18 @@ impl Recorder {
         let converter = Converter::new(&gpu.device, width, height)?;
         let pool = FramePool::new(&gpu.device, width, height)?;
 
+        let asked = config.encoder.is_some();
         let choices = match config.encoder {
             Some(choice) => vec![choice],
             None => default_encoders(config.display.vendor),
         };
         let (video, encoder) =
-            open_encoder(choices, &pool, config.fps, &config.display.adapter_name)?;
+            open_encoder(choices, &pool, config.fps, &config.display.adapter_name).map_err(
+                |e| Error::Encoder {
+                    asked,
+                    cause: Box::new(e),
+                },
+            )?;
         let mut streams = vec![Stream::video(&video)?];
         let mut audio_encoders = Vec::new();
         if config.audio.is_some() {
@@ -185,14 +202,16 @@ impl Recorder {
             width,
             height,
             gpu_priority,
+            _priority: priority,
         })
     }
 
-    /// False once recording has ended by itself, which only an error makes it do.
+    /// False once it has ended by itself. If [`finish`](Self::finish) then knows of no error, the
+    /// computer has slept.
     pub fn is_running(&self) -> bool {
         self.threads
             .as_ref()
-            .is_some_and(|t| !t.capture.is_finished())
+            .is_some_and(|t| !t.capture.is_finished() && !t.output.is_finished())
     }
 
     /// Size of the monitor now, comparable to that of the video. When a game has changed it, the
@@ -208,10 +227,9 @@ impl Recorder {
         self.trouble.recording.load(Ordering::Relaxed)
     }
 
-    /// Whether the replay is shorter than asked for, because it cannot be kept on disk.
-    /// [`Session::replay_error`] says why.
-    pub fn is_replay_cut(&self) -> bool {
-        self.trouble.replay.load(Ordering::Relaxed)
+    /// Why the replay is shorter than asked for: the disk did not take all of it.
+    pub fn replay_error(&self) -> Option<&Error> {
+        self.trouble.replay.get()
     }
 
     /// Starts writing everything to a file, beginning with the last keyframe: up to two seconds
@@ -222,7 +240,7 @@ impl Recorder {
             path: path.into(),
             reply,
         })?;
-        result.recv().unwrap_or_else(|_| Err(output::gone()))
+        result.recv().unwrap_or(Err(Error::Stopped))
     }
 
     /// Ends the recording with this moment. Its last sound is still on the way, so the file is
@@ -255,40 +273,45 @@ impl Recorder {
         self.messages
             .as_ref()
             .and_then(|messages| messages.send(message).ok())
-            .ok_or_else(output::gone)
+            .ok_or(Error::Stopped)
     }
 
     /// Stops and completes all files. After an error they still hold everything up to it, and so
     /// does what is left of the replay.
-    pub fn finish(mut self) -> (Result<Session>, Option<Rest>) {
+    pub fn finish(mut self) -> Finished {
         self.end().expect("finish() runs once")
     }
 
-    fn end(&mut self) -> Option<(Result<Session>, Option<Rest>)> {
+    fn end(&mut self) -> Option<Finished> {
         let threads = self.threads.take()?;
-        let ended = Instant::now();
         self.stop.store(true, Ordering::Relaxed);
         self.messages = None;
         // Each thread ends when the one before it hangs up. When one fails, its neighbours stop
-        // without an error of their own.
-        let capture = threads.capture.join().expect("the capture thread panicked");
-        let encoder = threads.encoder.join().expect("the encoder thread panicked");
+        // without an error of their own. A panic is a failure like any other: whoever records can
+        // begin anew.
+        let capture = threads.capture.join().unwrap_or(Err(Error::Stopped));
+        let encoder = threads.encoder.join().unwrap_or(Err(Error::Stopped));
         let audio = threads
             .audio
-            .map(|audio| audio.join().expect("the audio thread panicked"));
-        let ending = threads.output.join().expect("the output thread panicked");
-        let rest = ending
-            .replay
-            .map(|buffer| Rest::new(buffer, self.started, ended));
-        let session = encoder.and_then(|()| {
+            .map(|audio| audio.join().unwrap_or(Err(Error::Stopped)));
+        let output = threads.output.join();
+        // When the graphics card is gone the encoder fails as well, but only the capture says so.
+        let session = capture.and_then(|capture| {
+            encoder?;
+            if output.is_err() {
+                return Err(Error::Stopped);
+            }
             Ok(Session {
-                capture: capture?,
+                capture,
                 audio: audio.transpose()?,
-                recording: ending.recording,
-                replay_error: ending.replay_error,
             })
         });
-        Some((session, rest))
+        let ending = output.unwrap_or_default();
+        Some(Finished {
+            session,
+            recording: ending.recording,
+            rest: ending.replay.map(|buffer| Rest::new(buffer, self.started)),
+        })
     }
 }
 
@@ -387,9 +410,13 @@ impl Capture {
             self.monitor.store(pack(width, height), Ordering::Relaxed);
 
             // Slots that ran out meanwhile hold the same picture, which keeps the frame rate
-            // constant. A long standstill, such as the computer sleeping, stays a gap.
+            // constant. After more than a second they stay a gap.
             let next = self.clock.current(Instant::now()).max(slot + 1);
             let late = next - slot - 1;
+            if late > STANDSTILL.as_secs() * self.fps as u64 {
+                // The picture just taken comes from after the sleep.
+                break;
+            }
             stats.late += late;
             let filled = if late > self.fps as u64 {
                 slot + 1

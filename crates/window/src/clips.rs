@@ -120,9 +120,11 @@ fn cached(
         return Ok(made);
     }
     let made = make()?;
-    // Without the cache it only takes longer next time.
+    // Without the cache it only takes longer next time. Half a file would be taken for a whole one.
     let _ = fs::create_dir_all(folder);
-    let _ = fs::write(&file, &made);
+    if fs::write(&file, &made).is_err() {
+        let _ = fs::remove_file(&file);
+    }
     Ok(made)
 }
 

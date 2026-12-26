@@ -8,6 +8,7 @@ pub mod aac;
 pub mod audio;
 pub mod convert;
 pub mod d3d;
+mod disk;
 pub mod duplication;
 pub mod encode;
 mod error;

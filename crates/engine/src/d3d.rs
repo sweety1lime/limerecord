@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Interface;
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// A monitor attached to the desktop, together with the adapter that scans it out.
 /// Desktop Duplication works only through a device created on that adapter.
@@ -53,6 +53,16 @@ pub fn displays() -> Result<Vec<Display>> {
     let found = enumerate_displays();
     unsafe { SetThreadDpiAwarenessContext(previous) };
     found
+}
+
+/// The monitor with this number, counted from 1 in the order of [`displays`], or for 0 the main one.
+pub fn display(number: usize) -> Result<Display> {
+    let mut found = displays()?.into_iter();
+    match number.checked_sub(1) {
+        Some(index) => found.nth(index),
+        None => found.find(|display| display.primary),
+    }
+    .ok_or(Error::NoMonitor(number))
 }
 
 /// The names of the graphics cards, those without a monitor too: a laptop may have two.

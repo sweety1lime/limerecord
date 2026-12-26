@@ -152,7 +152,8 @@ pub(super) struct Watcher {
     devices: IMMDeviceEnumerator,
     outputs: HashMap<String, Output>,
     processes: HashMap<u32, Process>,
-    /// Everything that has opened a stream so far, with the channels of the device it is on.
+    /// Everything that has opened a stream so far, with the channels of the best device it has
+    /// been on.
     playing: HashMap<u32, Layout>,
     /// The thread to wake when a program opens its first stream.
     wake: Thread,
@@ -318,13 +319,22 @@ fn add_sessions(output: &Output, playing: &mut HashMap<u32, Layout>) -> Result<(
             // Windows' own sounds have no process.
             match session.GetProcessId() {
                 Ok(pid) if pid != 0 && session.GetState()? != AudioSessionStateExpired => {
-                    playing.insert(pid, output.layout);
+                    remember(playing, pid, output.layout);
                 }
                 _ => {}
             }
         }
     }
     Ok(())
+}
+
+/// Programs move between devices. Captured in more channels than the device has, their sound is as
+/// it should be; captured in fewer, it is quieter, even long after the move.
+fn remember(playing: &mut HashMap<u32, Layout>, pid: u32, layout: Layout) {
+    let known = playing.entry(pid).or_insert(layout);
+    if known.channels < layout.channels {
+        *known = layout;
+    }
 }
 
 fn device_id(device: &IMMDevice) -> Result<String> {
@@ -447,6 +457,20 @@ mod tests {
             chosen(&list, &[5, 20]),
             [(5, Role::Other), (20, Role::Game)]
         );
+    }
+
+    #[test]
+    fn a_program_that_has_been_on_a_better_device_keeps_its_channels() {
+        let surround = Layout::new(8, 0x63F);
+        let mut playing = HashMap::new();
+        for (layout, expected) in [
+            (Layout::STEREO, Layout::STEREO),
+            (surround, surround),
+            (Layout::STEREO, surround),
+        ] {
+            remember(&mut playing, 1, layout);
+            assert_eq!(playing[&1], expected);
+        }
     }
 
     #[test]

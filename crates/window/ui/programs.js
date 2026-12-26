@@ -10,8 +10,8 @@ const same = (one, other) => one.toLowerCase() === other.toLowerCase();
  */
 export function programs(games, saved, disabled, changed) {
   const list = el("ul", { className: "programs" });
-  const words = el("p", { className: "about", textContent: "Смотрю, что запущено" });
-  const root = el("div", { role: "group", "aria-label": "Что считать игрой" }, words, list);
+  const words = el("p", { className: "hint", textContent: "Смотрю, что запущено" });
+  const root = el("div", { role: "group", "aria-label": "Что считать игрой" }, list, words);
   const rows = new Map();
 
   const rule = (rules, name, exe) => rules[name].find((other) => same(other, exe));
@@ -27,9 +27,13 @@ export function programs(games, saved, disabled, changed) {
   }
 
   function add(program) {
-    const row = { box: el("input", { type: "checkbox", disabled }), title: el("span"), hint: el("small") };
+    const row = {
+      box: el("input", { type: "checkbox", disabled }),
+      title: el("span", { className: "name" }),
+      hint: el("span", { className: "hint" }),
+    };
     row.box.onchange = () => decide(row.program, row.box.checked);
-    row.item = el("li", {}, el("label", { className: "check" }, row.box, row.title, row.hint));
+    row.item = el("li", {}, el("label", { className: "check" }, row.box, el("span", {}, row.title, row.hint)));
     // Its place does not change with a click.
     row.first = counts(program);
     return row;

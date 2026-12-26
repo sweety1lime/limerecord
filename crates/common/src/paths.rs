@@ -82,7 +82,9 @@ impl Paths {
     pub fn log(&self, line: &str) {
         let file = OpenOptions::new().create(true).append(true).open(&self.log);
         if let Ok(mut file) = file {
-            let _ = writeln!(file, "{} {line}", time_name());
+            // In one piece, because several threads write here.
+            let line = format!("{} {line}\n", time_name());
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }

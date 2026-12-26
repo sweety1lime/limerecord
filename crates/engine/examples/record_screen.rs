@@ -179,7 +179,7 @@ fn main() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     let saved = recorder.stop_recording()?.wait();
-    let session = recorder.finish().0?;
+    let session = recorder.finish().session?;
     report(&saved?, &options, &session, &monitor.finish()?)
 }
 

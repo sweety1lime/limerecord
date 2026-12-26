@@ -4,29 +4,65 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>LimeRecord</title>
+<link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="main.js"></script>
 </head>
 <body>
 <header>
-  <button id="home" class="home" title="К списку клипов">
-    <svg id="slice" viewBox="-1 -1 2 2" aria-hidden="true">
-      <circle r=".97" class="peel"/><circle r=".78" class="pith"/><circle r=".64" class="flesh"/>
-      <path class="lines" d="M0-.7V.7M-.61-.35.61.35M-.61.35.61-.35"/>
-      <circle class="dot" cx=".5" cy=".5" r=".42"/>
+  <div class="brand">
+    <!-- The same cassette as in the notification area, in the same three states. -->
+    <svg id="cassette" viewBox="0 0 64 64" aria-hidden="true">
+      <defs>
+        <g id="lime">
+          <circle r="1" fill="#46960a"/><circle r=".82" fill="#f0fad7"/><circle r=".68" fill="#a5dc28"/>
+          <path d="M0-.72V.72M.624-.36L-.624.36M.624.36L-.624-.36" stroke="#f0fad7" stroke-width=".13"/>
+        </g>
+        <g id="grey">
+          <circle r="1" fill="#7a7f88"/><circle r=".82" fill="#eceef0"/><circle r=".68" fill="#b4bac2"/>
+          <path d="M0-.72V.72M.624-.36L-.624.36M.624.36L-.624-.36" stroke="#eceef0" stroke-width=".13"/>
+        </g>
+      </defs>
+      <rect x="1" y="9" width="62" height="46" rx="4" fill="#3a3d45"/>
+      <!-- Each stripe goes on under the next one, or the black would show between them. -->
+      <rect x="6" y="13" width="52" height="3.6" fill="#fbfcfc"/>
+      <rect x="6" y="15.4" width="52" height="3.6" fill="#6fa3ee"/>
+      <rect x="6" y="17.8" width="52" height="3.6" fill="#f6c92f"/>
+      <rect x="6" y="20.2" width="52" height="3.6" fill="#f28f2b"/>
+      <rect x="6" y="22.6" width="52" height="2.4" fill="#4db391"/>
+      <g class="on"><use href="#lime" transform="translate(19 40) scale(11)"/><use href="#lime" transform="translate(45 40) scale(11)"/></g>
+      <g class="off"><use href="#grey" transform="translate(19 40) scale(11)"/><use href="#grey" transform="translate(45 40) scale(11)"/></g>
+      <g class="dot"><circle cx="51" cy="50" r="14" fill="#17181c"/><circle cx="51" cy="50" r="11" fill="#e5483b"/></g>
     </svg>
     <span>LimeRecord</span>
-  </button>
-  <p id="state" role="status"></p>
+  </div>
+  <nav aria-label="Разделы">
+    <button id="to-list">Клипы</button>
+    <button id="to-settings">Настройки</button>
+  </nav>
+  <div id="state" role="status"><p></p><p></p></div>
   <div class="actions">
-    <button id="start" hidden>Запустить запись экрана</button>
+    <button id="start" class="main" hidden>Запустить запись экрана</button>
     <button id="save" hidden>Сохранить откат</button>
     <button id="record" hidden>Начать запись</button>
-    <button id="to-settings">Настройки</button>
   </div>
 </header>
+<div class="over"><div id="note" role="alert" hidden></div></div>
 <main id="page"></main>
-<div id="note" role="alert" hidden></div>
-<dialog id="ask"><form method="dialog"><p></p><div class="actions"><button value="yes"></button><button value="no">Отмена</button></div></form></dialog>
+<dialog id="ask" aria-labelledby="question"><form method="dialog" class="card"><p id="question"></p><div class="actions"><button class="main" value="yes"></button><button value="no">Отмена</button></div></form></dialog>
+<template id="blank-cassette">
+  <svg viewBox="0 0 760 420" aria-hidden="true">
+    <rect width="760" height="420" rx="14" fill="#17181c"/>
+    <path d="M0 392H760" stroke="#34363e" stroke-width="3"/>
+    <rect x="36" y="32" width="688" height="161" fill="#fbfcfc"/>
+    <rect x="36" y="188" width="688" height="15" fill="#6fa3ee"/>
+    <rect x="36" y="198" width="688" height="15" fill="#f6c92f"/>
+    <rect x="36" y="208" width="688" height="15" fill="#f28f2b"/>
+    <rect x="36" y="218" width="688" height="10" fill="#4db391"/>
+    <rect x="120" y="248" width="520" height="132" rx="8" fill="#2e3037"/>
+    <rect x="290" y="276" width="180" height="76" fill="#17181c"/>
+    <use href="#lime" transform="translate(206 314) scale(54)"/><use href="#lime" transform="translate(554 314) scale(54)"/>
+  </svg>
+</template>
 </body>
 </html>

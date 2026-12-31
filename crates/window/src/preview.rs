@@ -76,6 +76,8 @@ pub async fn preview_open(app: State<'_, App>, path: String, from: f64) -> Resul
         video.args(hardware.encoder.fast);
         video.args(["-b:v", "6M", "-maxrate", "9M", "-bufsize", "9M"]);
         video.args(["-g", "60", "-bf", "0", "-flush_packets", "1"]);
+        // The page can only play a stream without the track that chapters would add.
+        video.args(["-map_chapters", "-1"]);
         video.args(["-movflags", "empty_moov+default_base_moof+frag_keyframe"]);
         video.args(["-frag_duration", "200000", "-f", "mp4", "-"]);
         let mut programs = vec![ffmpeg::start(&mut video)?];

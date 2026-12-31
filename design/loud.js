@@ -32,9 +32,12 @@ export function loudPlaces(waves, lane, length, most = 3) {
   return found.sort((one, other) => one - other);
 }
 
-/** The piece to choose round a place. At the end of a clip it is moved back, not cut short. */
-export function piece(second, length) {
+/**
+ * The piece to choose round a place, with so many seconds `before` it. At the end of a clip it is
+ * moved back, not cut short.
+ */
+export function piece(second, length, before = BEFORE) {
   const long = Math.min(length, BEFORE + AFTER);
-  const from = Math.min(Math.max(0, second - BEFORE), length - long);
+  const from = Math.min(Math.max(0, second - before), length - long);
   return { from, to: from + long };
 }

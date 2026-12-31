@@ -49,6 +49,8 @@ pub(crate) enum Message {
         until: Duration,
         reply: Sender<Result<SavedFile>>,
     },
+    /// Marks this moment, counted from the start of the session, in every file it lies in.
+    Mark(Duration),
 }
 
 #[derive(Debug)]
@@ -235,7 +237,18 @@ impl Writer {
         self.muxer.write(stream, &mut packet)
     }
 
-    fn finish(self) -> Result<SavedFile> {
+    /// Of `marks`, given like the timestamps of the video, those that lie in the file become part
+    /// of it.
+    fn finish(mut self, marks: &[i64]) -> Result<SavedFile> {
+        let start = self.start.first().copied().unwrap_or_default();
+        let mut inside: Vec<i64> = marks
+            .iter()
+            .map(|mark| mark - start)
+            .filter(|mark| (1..self.end).contains(mark))
+            .collect();
+        inside.dedup();
+        // A file without its marks is better than none.
+        let _ = self.muxer.set_chapters(&inside, self.end);
         let finished = self.muxer.finish();
         if self.start.is_empty() {
             let _ = fs::remove_file(&self.path);
@@ -331,9 +344,9 @@ impl Recording {
         }
     }
 
-    fn finish(self) -> Result<SavedFile> {
+    fn finish(self, marks: &[i64]) -> Result<SavedFile> {
         // After an error the file is still completed as far as possible.
-        let mut saved = self.writer.finish()?;
+        let mut saved = self.writer.finish(marks)?;
         // The first error tells the most.
         let cut = self.error.or(saved.cut);
         saved.cut = cut.map(|e| diagnose(&saved.path, e));
@@ -393,6 +406,10 @@ impl Output {
                     until,
                     reply,
                 }) => self.save_replay(path, since, until, reply),
+                Ok(Message::Mark(moment)) => {
+                    let moment = self.buffer.streams()[0].ticks(moment);
+                    self.buffer.mark(moment);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -410,7 +427,7 @@ impl Output {
             let _ = thread.join();
         }
         Ending {
-            recording: self.recordings.pop().map(Recording::finish),
+            recording: (self.recordings.pop()).map(|r| r.finish(self.buffer.marks())),
             replay: self.replay.is_some().then_some(self.buffer),
         }
     }
@@ -500,7 +517,7 @@ impl Output {
         }) {
             let mut recording = recording;
             let reply = recording.end.take().map(|(_, reply)| reply);
-            let result = recording.finish();
+            let result = recording.finish(self.buffer.marks());
             if let Some(reply) = reply {
                 let _ = reply.send(result);
             }
@@ -576,10 +593,12 @@ fn write_replay(
         })
     });
     let result = match written {
-        Ok(()) => writer.finish().and_then(|saved| match saved.cut {
-            Some(e) => Err(e),
-            None => Ok(SavedFile { cut, ..saved }),
-        }),
+        Ok(()) => writer
+            .finish(&clip.marks)
+            .and_then(|saved| match saved.cut {
+                Some(e) => Err(e),
+                None => Ok(SavedFile { cut, ..saved }),
+            }),
         Err(e) => {
             drop(writer);
             Err(e)
@@ -740,6 +759,10 @@ pub(crate) mod tests {
             Saving(result)
         }
 
+        fn mark(&self) {
+            self.messages.send(Message::Mark(self.time())).unwrap();
+        }
+
         fn start_recording(&self, path: &Path) -> Result<()> {
             let (reply, result) = mpsc::channel();
             let path = path.into();
@@ -856,6 +879,73 @@ pub(crate) mod tests {
         let seconds = wanted as f64 / FPS as f64;
         assert!((-0.03..0.03).contains(&audio.0), "sound at {}", audio.0);
         assert!((audio.1 - seconds).abs() < 0.03, "sound until {}", audio.1);
+    }
+
+    /// Where the chapters of a file begin, in pictures.
+    fn chapters(path: &Path) -> Vec<i64> {
+        let name = c_string(path.to_str().unwrap()).unwrap();
+        unsafe {
+            let mut context = ptr::null_mut();
+            let opened =
+                ff::avformat_open_input(&mut context, name.as_ptr(), ptr::null(), ptr::null_mut());
+            check("avformat_open_input", opened).unwrap();
+            let pictures = ff::AVRational {
+                num: 1,
+                den: FPS as i32,
+            };
+            let starts = (0..(*context).nb_chapters as usize)
+                .map(|index| &**(*context).chapters.add(index))
+                .map(|chapter| ff::av_rescale_q(chapter.start, chapter.time_base, pictures))
+                .collect();
+            ff::avformat_close_input(&mut context);
+            starts
+        }
+    }
+
+    #[test]
+    fn a_mark_is_in_every_file_that_holds_its_moment() {
+        for extension in ["mp4", "mkv"] {
+            let folder = Folder::new(&format!("marks-{extension}"));
+            let file = |name: &str| folder.0.join(name).with_extension(extension);
+            let mut session = Session::new(Some(ReplayConfig {
+                length: Duration::from_secs(5),
+                directory: folder.0.join("unused"),
+            }));
+            session.play(1);
+            session.mark();
+            session.play(5);
+            // Begins with picture 42.
+            session.start_recording(&file("recording")).unwrap();
+            session.play(6);
+            session.mark();
+            // Twice at once is still one moment.
+            session.mark();
+            session.play(12);
+            session.mark();
+            session.play(13);
+            // Begins with picture 63.
+            let replay = session.save_replay(&file("replay"));
+            let recording = session.stop_recording();
+            session.play(14);
+            session.mark();
+            session.play(16);
+            replay.wait().unwrap();
+            assert_eq!(chapters(&file("replay")), [0, 120 - 63]);
+            recording.wait().unwrap();
+            assert_eq!(chapters(&file("recording")), [0, 60 - 42, 120 - 42]);
+            assert_clip(&file("recording"), 50, 130);
+
+            // What a session leaves knows its marks too, and so does a recording that it ends.
+            session.start_recording(&file("ended")).unwrap();
+            let ending = session.finish();
+            ending.recording.unwrap().unwrap();
+            assert_eq!(chapters(&file("ended")), []);
+            let rest = Rest::new(ending.replay.unwrap(), Instant::now());
+            rest.save(&file("rest"), None).unwrap().wait().unwrap();
+            // Begins with picture 21, because it keeps a little more than it has to.
+            let marks = [60, 120, 140].map(|picture| picture - 21);
+            assert_eq!(chapters(&file("rest"))[1..], marks);
+        }
     }
 
     #[test]

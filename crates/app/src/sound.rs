@@ -12,6 +12,7 @@ pub enum Signal {
     RecordingStarted,
     RecordingStopped,
     Failed,
+    Marked,
 }
 
 const RATE: u32 = 48_000;
@@ -20,13 +21,14 @@ const VOLUME: f32 = 0.125;
 
 /// Plays a signal in the background. The recorder leaves its own sound out of recordings.
 pub fn play(signal: Signal) {
-    static SOUNDS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+    static SOUNDS: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
     let sounds = SOUNDS.get_or_init(|| {
         [
             wave(&[(880.0, 0.0), (1318.5, 0.09)]),
             wave(&[(659.3, 0.0)]),
             wave(&[(659.3, 0.0), (440.0, 0.09)]),
             wave(&[(220.0, 0.0), (220.0, 0.2)]),
+            wave(&[(1318.5, 0.0)]),
         ]
     });
     let sound = &sounds[signal as usize];

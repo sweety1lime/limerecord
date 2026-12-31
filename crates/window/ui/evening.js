@@ -189,7 +189,7 @@ function none(go, unfollow) {
     const { hotkeys, replay } = settings;
     about.textContent = `Играй как обычно. Когда случится что-то стоящее, нажми клавиши, и последние ${spoken(replay.minutes * 60)} окажутся здесь.`;
     keys.replaceChildren(...[
-      [hotkeys.save_replay, `Сохранить ${spoken(replay.minutes * 60)}`], [hotkeys.save_short, `Сохранить ${spoken(replay.short_seconds)}`], [hotkeys.record, "Начать и остановить запись"],
+      [hotkeys.save_replay, `Сохранить ${spoken(replay.minutes * 60)}`], [hotkeys.save_short, `Сохранить ${spoken(replay.short_seconds)}`], [hotkeys.record, "Начать и остановить запись"], [hotkeys.mark, "Поставить метку"],
     ].map(([key, does]) => el("div", {}, el("kbd", { textContent: key }), el("span", { textContent: does }))));
   }));
   draw().catch(() => {});

@@ -281,6 +281,12 @@ impl Recorder {
         Ok(Saving(result))
     }
 
+    /// Marks this moment. It becomes a chapter of the recording that runs and of every replay that
+    /// holds it.
+    pub fn mark(&self) -> Result<()> {
+        self.send(Message::Mark(self.started.elapsed()))
+    }
+
     fn send(&self, message: Message) -> Result<()> {
         self.messages
             .as_ref()

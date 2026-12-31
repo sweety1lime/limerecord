@@ -369,6 +369,8 @@ fn encode(
             ffmpeg.args(["-tag:v", "hvc1"]);
         }
     }
+    // Marks are the user's own, and chapters would add a track that not every chat expects.
+    ffmpeg.args(["-map_chapters", "-1"]);
     // The index in front lets a clip play before it has loaded.
     ffmpeg.args(["-movflags", "+faststart", "-f", "mp4"]);
     let mut child = ffmpeg::start(ffmpeg.arg(target).stderr(Stdio::piped()))?;
@@ -422,6 +424,7 @@ mod tests {
             fps: 60.0,
             hevc: true,
             lanes: (1..=4).map(lane).collect(),
+            marks: Vec::new(),
         }
     }
 

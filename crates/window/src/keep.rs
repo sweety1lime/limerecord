@@ -120,14 +120,20 @@ mod tests {
 
     use super::*;
 
-    /// Eight seconds with a keyframe each second and two named sounds.
+    /// Eight seconds with a keyframe each second, two named sounds and marks at 2 and 5 seconds.
     fn clip(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("limerecord-keep-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let clip = folder.join(name);
+        let marks = folder.join("marks.txt");
+        let chapter =
+            |[start, end]: [u32; 2]| format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\n");
+        let chapters = [[0, 2], [2, 5], [5, 8]].map(chapter).concat();
+        fs::write(&marks, format!(";FFMETADATA1\n{chapters}")).unwrap();
         let mut ffmpeg = ffmpeg::command("ffmpeg.exe").unwrap();
         ffmpeg.args(["-y", "-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=8"]);
         ffmpeg.args(["-f", "lavfi", "-i", "sine=r=48000:d=8"]);
+        ffmpeg.arg("-i").arg(marks).args(["-map_chapters", "2"]);
         ffmpeg.args(["-map", "0:v", "-map", "1:a", "-map", "1:a"]);
         for (track, name) in ["Game", "Microphone"].into_iter().enumerate() {
             for key in ["title", "handler_name"] {
@@ -155,6 +161,10 @@ mod tests {
             // It begins with the keyframe before.
             assert!((after.length - 3.0).abs() < 0.2, "{name}: {}", after.length);
             assert_eq!(after.lanes, before.lanes, "{name}");
+            assert_eq!(before.marks, [2.0, 5.0], "{name}");
+            // Cutting may move it by a few microseconds.
+            assert_eq!(after.marks.len(), 1, "{name}");
+            assert!((after.marks[0] - 2.0).abs() < 0.001, "{name}");
             let kept = fs::metadata(&clip).unwrap().modified().unwrap();
             assert_eq!(kept, time, "{name}");
             fs::remove_file(&clip).unwrap();

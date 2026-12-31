@@ -30,6 +30,7 @@ pub enum Action {
     SaveReplay = 1,
     ToggleRecording = 2,
     SaveShort = 8,
+    Mark = 9,
 }
 
 impl Action {
@@ -38,6 +39,7 @@ impl Action {
             Action::SaveReplay,
             Action::ToggleRecording,
             Action::SaveShort,
+            Action::Mark,
         ]
         .into_iter()
         .find(|action| *action as usize == number)

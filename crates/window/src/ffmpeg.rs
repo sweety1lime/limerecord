@@ -149,6 +149,9 @@ pub struct Info {
     pub hevc: bool,
     /// Sounds that can be mixed.
     pub lanes: Vec<Lane>,
+    /// Moments marked while recording, in seconds. What was read before there were any has none.
+    #[serde(default)]
+    pub marks: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -162,7 +165,7 @@ pub fn probe(path: &Path) -> Result<Info> {
     let json = output(
         command("ffprobe.exe")?
             .args(["-show_entries", "format=duration"])
-            .args(["-show_streams", "-of", "json"])
+            .args(["-show_streams", "-show_chapters", "-of", "json"])
             .arg(path),
     )
     .map_err(|_| "Похоже, файл повреждён.")?;
@@ -183,6 +186,12 @@ fn read_probe(json: &[u8]) -> Option<Info> {
             .unwrap_or_default()
             .to_string()
     });
+    let chapters = json["chapters"].as_array().into_iter().flatten();
+    // One always begins with the clip. Of a clip that has been cut it may be what is left of a mark
+    // from before.
+    let marks = chapters
+        .filter_map(|chapter| chapter["start_time"].as_str()?.parse().ok())
+        .filter(|start| *start > 0.0);
     Some(Info {
         length: json["format"]["duration"].as_str()?.parse().ok()?,
         width: video["width"].as_u64()? as u32,
@@ -190,6 +199,7 @@ fn read_probe(json: &[u8]) -> Option<Info> {
         fps: frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?.max(1.0),
         hevc: video["codec_name"] == "hevc",
         lanes: lanes(names.collect()),
+        marks: marks.collect(),
     })
 }
 
@@ -285,11 +295,13 @@ mod tests {
             {"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,"avg_frame_rate":"60/1"},
             {"codec_type":"audio","tags":{"handler_name":"Mix"}},
             {"codec_type":"audio","tags":{"handler_name":"Game","name":"Game"}}],
+            "chapters":[{"start_time":"0.000000"},{"start_time":"12.500000"}],
             "format":{"duration":"31.68"}}"#;
         let info = read_probe(json).unwrap();
         assert_eq!((info.width, info.height, info.fps), (1920, 1080, 60.0));
         assert!(info.hevc);
         assert_eq!(info.lanes.len(), 1);
+        assert_eq!(info.marks, [12.5]);
         assert!(read_probe(br#"{"streams":[],"format":{"duration":"1"}}"#).is_none());
     }
 }

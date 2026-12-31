@@ -127,6 +127,8 @@ pub(crate) struct Clip {
     pub start: i64,
     /// The first of them may lie before `start`, for sound that arrived ahead of its picture.
     pub segments: Vec<Arc<Segment>>,
+    /// Every mark of the session, also those from outside of this stretch.
+    pub marks: Vec<i64>,
 }
 
 impl Clip {
@@ -160,6 +162,9 @@ pub(crate) struct ReplayBuffer {
     open: Open,
     /// Where the last picture ends, in the time base of the video.
     end: i64,
+    /// The moments the user has marked. They are never dropped: a recording that runs beside may
+    /// have begun long before the replay, and they are few.
+    marks: Vec<i64>,
     /// The first error of the disk.
     pub error: Option<Error>,
 }
@@ -181,6 +186,7 @@ impl ReplayBuffer {
             segments: VecDeque::new(),
             open: Open::default(),
             end: 0,
+            marks: Vec::new(),
             error: None,
         })
     }
@@ -312,7 +318,17 @@ impl ReplayBuffer {
         Some(Clip {
             start: all[first].start?,
             segments: all[first.saturating_sub(1)..].to_vec(),
+            marks: self.marks.clone(),
         })
+    }
+
+    /// Remembers a moment, in the time base of the video.
+    pub fn mark(&mut self, moment: i64) {
+        self.marks.push(moment);
+    }
+
+    pub fn marks(&self) -> &[i64] {
+        &self.marks
     }
 
     pub fn streams(&self) -> &Arc<[Stream]> {

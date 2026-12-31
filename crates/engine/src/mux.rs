@@ -225,6 +225,53 @@ impl Muxer {
         Ok(())
     }
 
+    /// Divides the file into chapters that begin at these moments, given in the time base of the
+    /// video and in their order. To be called before [`finish`](Self::finish), which writes them.
+    pub fn set_chapters(&mut self, marks: &[i64], end: i64) -> Result<()> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        // Without a chapter at its very beginning an MP4 cannot tell where the first one starts:
+        // whatever copies the file moves that one to zero.
+        let starts: Vec<i64> = [0].into_iter().chain(marks.iter().copied()).collect();
+        // Everything here belongs to the context at once, so that it is freed with it.
+        unsafe {
+            let size = starts.len() * size_of::<*mut ff::AVChapter>();
+            (*self.context).chapters = ff::av_mallocz(size).cast();
+            if (*self.context).chapters.is_null() {
+                return Err(Error::Unsupported("cannot allocate chapters".into()));
+            }
+            for (number, &start) in starts.iter().enumerate() {
+                let chapter: *mut ff::AVChapter = ff::av_mallocz(size_of::<ff::AVChapter>()).cast();
+                if chapter.is_null() {
+                    return Err(Error::Unsupported("cannot allocate a chapter".into()));
+                }
+                *(*self.context).chapters.add(number) = chapter;
+                (*self.context).nb_chapters += 1;
+                (*chapter).id = number as i64 + 1;
+                (*chapter).time_base = self.source_time_bases[0];
+                (*chapter).start = start;
+                (*chapter).end = starts.get(number + 1).copied().unwrap_or(end).max(start);
+                // Players show these names to the user.
+                let title = match number {
+                    0 => "Начало".into(),
+                    _ => format!("Метка {number}"),
+                };
+                let title = c_string(&title)?;
+                check(
+                    "av_dict_set",
+                    ff::av_dict_set(
+                        &mut (*chapter).metadata,
+                        c"title".as_ptr(),
+                        title.as_ptr(),
+                        0,
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the index and closes the file. When that fails, as on a full disk, everything
     /// written before can still be read.
     pub fn finish(mut self) -> Result<()> {

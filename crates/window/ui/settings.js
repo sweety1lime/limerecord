@@ -118,7 +118,7 @@ function build(root, page, reload) {
     return select;
   };
   const wide = (text, onclick) => el("button", { type: "button", className: "wide", textContent: text, onclick });
-  const hotkey = (text, name) => {
+  const hotkey = (text, name, hint = null) => {
     const button = wide(now.hotkeys[name]);
     button.ariaLabel = `${text}: ${now.hotkeys[name]}`;
     const isWaiting = () => button.classList.contains("dashed");
@@ -148,7 +148,7 @@ function build(root, page, reload) {
       rest();
       changed();
     };
-    return row(text, null, button);
+    return row(text, hint, button);
   };
 
   const { audio, files, replay, sounds, updates, video, window: opening } = now;
@@ -226,7 +226,8 @@ function build(root, page, reload) {
       row("Сразу выбирать громкое место", "Клип откроется с куском, где в голосовом чате было громче всего.",
         either("Сразу выбирать громкое место", opening.loud_place, (on) => (opening.loud_place = on)))),
     section("Клавиши",
-      hotkey("Сохранить откат", "save_replay"), hotkey("Сохранить короткий откат", "save_short"), hotkey("Начать и остановить запись", "record")),
+      hotkey("Сохранить откат", "save_replay"), hotkey("Сохранить короткий откат", "save_short"), hotkey("Начать и остановить запись", "record"),
+      hotkey("Поставить метку", "mark", "Момент видно на ленте клипа, и клип открывается на первой метке.")),
     section("Видео и файлы",
       row("Кадров в секунду", null, choice("Кадров в секунду", plain([30, 60, 120, 144]), video.fps, (value) => (video.fps = value))),
       row("Что записывать, если игра в окне", null,

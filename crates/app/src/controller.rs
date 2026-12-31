@@ -54,6 +54,7 @@ pub enum Command {
     SaveShort,
     ToggleRecording,
     ToggleReplay,
+    Mark,
     Quit,
 }
 
@@ -238,6 +239,7 @@ impl<E: Fn(Event)> Controller<E> {
                 Ok(Command::SaveShort) => self.save_replay(true),
                 Ok(Command::ToggleRecording) => self.toggle_recording(),
                 Ok(Command::ToggleReplay) => self.toggle_replay(),
+                Ok(Command::Mark) => self.mark(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -671,6 +673,23 @@ impl<E: Fn(Event)> Controller<E> {
                 self.signal(Signal::RecordingStarted);
             }
             Err(e) => self.trouble("Запись не началась", &e),
+        }
+    }
+
+    /// Marks this moment in the recording and in the replay, whichever there is.
+    fn mark(&mut self) {
+        let kept = |session: &&Session| self.recording || session.plan.replay.is_some();
+        let marked = match self.session.as_ref().filter(kept) {
+            Some(session) => session.recorder.mark(),
+            None => Err(Error::NothingYet),
+        };
+        match (marked, &self.failure) {
+            (Ok(()), _) => self.signal(Signal::Marked),
+            (Err(_), Some((reason, _))) => self.notice("Метка не поставлена", reason.clone()),
+            (Err(_), None) => self.notice(
+                "Метка не поставлена",
+                "Её некуда ставить: запись не идёт, и отката наготове нет.".into(),
+            ),
         }
     }
 

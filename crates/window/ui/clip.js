@@ -21,6 +21,10 @@ const MARGIN = 120;
 const SHORTEST = 0.5;
 /** Leaving out less than this share of a clip is not worth offering. */
 const WORTH = 0.05;
+/** Whoever sets a mark has just seen something, so most of its piece lies before it, in seconds. */
+const SEEN = 24;
+/** The line that shows on the tape where exactly a mark is, in pixels. */
+const NOTCH = 14;
 /** How long the choice of a piece waits for the sound to be read, in milliseconds. */
 const PATIENCE = 1500;
 
@@ -182,10 +186,11 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
   };
 
   function build(details) {
-    const { length, lanes } = details;
+    const { length, lanes, marks } = details;
     const view = { from: 0, to: length };
     const before = remembered.get(key(clip));
-    const part = before?.part ?? (whole ? { from: 0, to: length } : piece(length, length));
+    const round = (moment) => piece(moment, length, SEEN);
+    const part = before?.part ?? (whole ? { from: 0, to: length } : marks.length ? round(marks[0]) : piece(length, length));
     const loudness = before?.loudness ?? lanes.map(() => 1);
     /** Where the part for an upright video lies, from 0 at the left edge to 1 at the right one. */
     let across = before?.across ?? 0.5;
@@ -193,6 +198,12 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     let decided = false;
     let waves = null;
     let palette = null;
+    const moments = marks.map((second, index) => ({
+      second,
+      label: el("button", { textContent: `метка, ${clock(second)}`, title: "Взять кусок вокруг метки. Клавиша M переходит к следующей, с Shift к прошлой", onclick: () => toMark(index) }),
+    }));
+    /** The mark whose piece was taken last. */
+    let marked = marks.findIndex((second) => second >= part.from && second <= part.to);
     let places = [];
     /** Whether the plate offers the places to send to. */
     let choosing = true;
@@ -281,7 +292,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     }
 
     // The tape
-    const labels = el("div", { className: "places" });
+    const labels = el("div", { className: "places" }, moments.map(({ label }) => label));
     const canvas = el("canvas");
     const edges = { from: edge("from", "Начало"), to: edge("to", "Конец") };
     const needle = el("div", { className: "needle" });
@@ -448,6 +459,13 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         paint.fillStyle = style("chosen");
         paint.fillRect(from, 0, to - from, LINE);
       }
+      for (const { second } of moments) {
+        const x = Math.round(share(second) * wide);
+        paint.fillStyle = style("ground");
+        paint.fillRect(x - 2, 0, 4, NOTCH + 1);
+        paint.fillStyle = style(isInside(second) ? "text" : "quiet");
+        paint.fillRect(x - 1, 0, 2, NOTCH);
+      }
       drawPlaces(wide);
       place();
       tick();
@@ -472,19 +490,25 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       return loudest / 255;
     }
 
-    /** The labels over the tape. One that would lie on another waits until the view is closer. */
+    const isInside = (second) => second >= part.from && second <= part.to;
+
+    /**
+     * The labels over the tape. One that would lie on another waits until the view is closer, and
+     * what the user has marked comes before what was merely loud.
+     */
     function drawPlaces(wide) {
-      let free = 0;
-      for (const { second, label } of places) {
+      const taken = [];
+      for (const { second, label } of [...moments, ...places]) {
         const middle = share(second) * wide;
         label.hidden = false;
         const half = label.offsetWidth / 2;
         const left = Math.min(Math.max(middle, half), wide - half) - half;
-        label.hidden = middle < 0 || middle > wide || left < free;
+        const right = left + half * 2;
+        label.hidden = middle < 0 || middle > wide || taken.some(([from, to]) => left < to && right > from);
         if (label.hidden) continue;
         label.style.left = `${left}px`;
-        label.classList.toggle("inside", second >= part.from && second <= part.to);
-        free = left + half * 2;
+        label.classList.toggle("inside", isInside(second));
+        taken.push([left, right]);
       }
     }
 
@@ -647,23 +671,34 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       if (source == null) return;
       places = loudPlaces(waves, source, length).map((second) => ({
         second,
-        label: el("button", { textContent: `громко, ${clock(second)}`, title: "Взять кусок вокруг этого места", onclick: () => take(second) }),
+        label: el("button", { textContent: `громко, ${clock(second)}`, title: "Взять кусок вокруг этого места", onclick: () => take(piece(second, length)) }),
       }));
-      labels.replaceChildren(...places.map(({ label }) => label));
+      // With the Tab key they come in the order in which they are seen.
+      labels.replaceChildren(...[...moments, ...places].sort((one, other) => one.second - other.second).map(({ label }) => label));
       if (before) return;
       lane = source;
       // Nothing moves any more under the hands of whoever has begun to work.
-      if (!whole && !touched && settings?.window.loud_place !== false) take(loudPlaces(waves, source, length, 1)[0]);
+      if (!whole && !marks.length && !touched && settings?.window.loud_place !== false) take(piece(loudPlaces(waves, source, length, 1)[0], length));
     }
 
-    function take(second) {
-      Object.assign(part, piece(second, length));
+    function toMark(index) {
+      marked = index;
+      take(round(marks[index]));
+    }
+
+    /** To the next mark, or to the one before. After the last one comes the first again. */
+    function stepMark(step) {
+      if (marks.length) toMark(marked < 0 ? (step > 0 ? 0 : marks.length - 1) : (marked + step + marks.length) % marks.length);
+    }
+
+    function take(chosen) {
+      Object.assign(part, chosen);
       if (!decided) return;
       changed();
       player.seek(part.from);
     }
 
-    const patience = setTimeout(decide, before || whole ? 0 : PATIENCE);
+    const patience = setTimeout(decide, before || whole || marks.length ? 0 : PATIENCE);
     listen()
       .catch(() => closed || note("Громкость на ленте не нарисовалась: звук клипа не читается."))
       .finally(() => {
@@ -688,6 +723,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         ArrowRight: typing ? null : () => jump(player.time + 5),
         KeyI: () => mark("from"),
         KeyO: () => mark("to"),
+        KeyM: () => stepMark(event.shiftKey ? -1 : 1),
       }[event.code] ?? (offer && (() => offer.click()));
       if (!act) return;
       event.preventDefault();

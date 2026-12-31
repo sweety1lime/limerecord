@@ -82,11 +82,24 @@ pub struct Hotkeys {
     pub save_replay: Hotkey,
     pub save_short: Hotkey,
     pub record: Hotkey,
+    pub mark: Hotkey,
 }
 
-/// What the short replay is saved with, unless the file says otherwise: the first that is free. A
-/// file from before there was this hotkey may use one of them for something else.
-const SAVE_SHORT: [&str; 3] = ["Ctrl+Shift+F8", "Ctrl+Shift+F7", "Ctrl+Shift+F11"];
+/// Hotkeys that came later. Unless the file names one it is the first of these that is free: a file
+/// from before there was this hotkey may use one of them for something else. There is one more of
+/// them than there are other hotkeys.
+const SAVE_SHORT: [&str; 4] = [
+    "Ctrl+Shift+F8",
+    "Ctrl+Shift+F7",
+    "Ctrl+Shift+F11",
+    "Ctrl+Shift+F6",
+];
+const MARK: [&str; 4] = [
+    "Ctrl+Shift+F7",
+    "Ctrl+Shift+F11",
+    "Ctrl+Shift+F6",
+    "Ctrl+Shift+F8",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -173,6 +186,7 @@ impl Default for Hotkeys {
             save_replay: parse("Ctrl+Shift+F10"),
             save_short: parse(SAVE_SHORT[0]),
             record: parse("Ctrl+Shift+F9"),
+            mark: parse(MARK[0]),
         }
     }
 }
@@ -206,19 +220,30 @@ impl Replay {
 }
 
 impl Hotkeys {
-    fn find_short(&mut self, file: &str) {
-        let named = file.parse::<DocumentMut>().is_ok_and(|file| {
+    /// Gives those that the file does not name keys that are free.
+    fn find_free(&mut self, file: &str) {
+        let file = file.parse::<DocumentMut>().unwrap_or_default();
+        let named = |name: &str| {
             let hotkeys = file.get("hotkeys").and_then(|item| item.as_table_like());
-            hotkeys.is_some_and(|hotkeys| hotkeys.contains_key("save_short"))
-        });
-        if named {
-            return;
+            hotkeys.is_some_and(|hotkeys| hotkeys.contains_key(name))
+        };
+        let mut taken = vec![self.save_replay.clone(), self.record.clone()];
+        let mut late = [
+            (named("save_short"), &SAVE_SHORT, &mut self.save_short),
+            (named("mark"), &MARK, &mut self.mark),
+        ];
+        // The user's own choice comes first.
+        late.sort_by_key(|(named, ..)| !named);
+        for (named, keys, hotkey) in late {
+            if !named {
+                *hotkey = keys
+                    .iter()
+                    .filter_map(|text| text.parse::<Hotkey>().ok())
+                    .find(|key| !taken.iter().any(|other| key.is_same(other)))
+                    .expect("the others take no more than three of four");
+            }
+            taken.push(hotkey.clone());
         }
-        let free = SAVE_SHORT
-            .iter()
-            .filter_map(|text| text.parse::<Hotkey>().ok())
-            .find(|key| !key.is_same(&self.save_replay) && !key.is_same(&self.record));
-        self.save_short = free.expect("two hotkeys take no more than two of three");
     }
 }
 
@@ -237,7 +262,7 @@ impl Settings {
         let text = text.trim_start_matches('\u{feff}');
         let mut settings: Self = toml_edit::de::from_str(text)
             .map_err(|e| mistake(text, e.span().unwrap_or_default(), e.message()))?;
-        settings.hotkeys.find_short(text);
+        settings.hotkeys.find_free(text);
         settings.check()?;
         Ok(settings)
     }
@@ -260,12 +285,19 @@ impl Settings {
             save_replay,
             save_short,
             record,
+            mark,
         } = &self.hotkeys;
         if save_replay.is_same(record) || save_short.is_same(record) {
             return Err("hotkeys: у отката и записи одинаковые клавиши".into());
         }
         if save_replay.is_same(save_short) {
             return Err("hotkeys: у обоих откатов одинаковые клавиши".into());
+        }
+        if [save_replay, save_short, record]
+            .iter()
+            .any(|key| key.is_same(mark))
+        {
+            return Err("hotkeys: клавиши метки уже заняты откатом или записью".into());
         }
         Ok(())
     }
@@ -388,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn the_short_replay_takes_a_key_that_is_free() {
+    fn later_hotkeys_take_keys_that_are_free() {
         let keys = |text: &str| Settings::parse(text).map(|settings| settings.hotkeys);
         let short = |text: &str| keys(text).unwrap().save_short.to_string();
         // Files from before there was a short replay.
@@ -399,6 +431,16 @@ mod tests {
         );
         let both = "[hotkeys]\nrecord = \"Ctrl+Shift+F8\"\nsave_replay = \"Ctrl+Shift+F7\"";
         assert_eq!(short(both), "Ctrl+Shift+F11");
+
+        let mark = |text: &str| keys(text).unwrap().mark.to_string();
+        assert_eq!(mark(""), "Ctrl+Shift+F7");
+        assert_eq!(mark(both), "Ctrl+Shift+F6");
+        let named = "[hotkeys]\nmark = \"Ctrl+Shift+F8\"";
+        assert_eq!(
+            (short(named), mark(named)),
+            ("Ctrl+Shift+F7".into(), "Ctrl+Shift+F8".into())
+        );
+        assert!(keys("[hotkeys]\nmark = \"Ctrl+Shift+F9\"").is_err());
         // Whoever has named it hears of the mistake.
         assert!(keys("[hotkeys]\nsave_short = \"Shift+Ctrl+F10\"").is_err());
         assert!(Settings::parse("[replay]\nshort_seconds = 1").is_err());

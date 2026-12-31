@@ -46,6 +46,7 @@ const OPEN: usize = 5;
 const AUTOSTART: usize = 6;
 const QUIT: usize = 7;
 const SAVE_SHORT: usize = Action::SaveShort as usize;
+const MARK: usize = Action::Mark as usize;
 
 /// Lets other threads tell the tray that there is something to pick up.
 #[derive(Clone, Copy)]
@@ -251,6 +252,7 @@ impl Tray {
             (SAVE_REPLAY, &wanted.save_replay),
             (SAVE_SHORT, &wanted.save_short),
             (RECORD, &wanted.record),
+            (MARK, &wanted.mark),
         ];
         // All of them first: a key may have moved from one to another.
         if self.hotkeys.is_some() {
@@ -297,7 +299,7 @@ impl Tray {
             "Начать запись"
         };
         let line = (MF_SEPARATOR, 0, String::new());
-        let items: [(MENU_ITEM_FLAGS, usize, String); 12] = [
+        let items: [(MENU_ITEM_FLAGS, usize, String); 13] = [
             (MF_GRAYED, 0, summary),
             line.clone(),
             (MF_DEFAULT, OPEN, "Открыть LimeRecord".into()),
@@ -315,6 +317,11 @@ impl Tray {
                 ),
             ),
             (MF_STRING, RECORD, format!("{record}\t{}", keys.record)),
+            (
+                enabled(status.ready || status.recording),
+                MARK,
+                format!("Поставить метку\t{}", keys.mark),
+            ),
             (
                 checked(status.wanted),
                 REPLAY,
@@ -345,6 +352,7 @@ impl Tray {
             SAVE_REPLAY => self.command(Command::SaveReplay),
             SAVE_SHORT => self.command(Command::SaveShort),
             RECORD => self.command(Command::ToggleRecording),
+            MARK => self.command(Command::Mark),
             REPLAY => self.command(Command::ToggleReplay),
             QUIT => self.command(Command::Quit),
             AUTOSTART => {

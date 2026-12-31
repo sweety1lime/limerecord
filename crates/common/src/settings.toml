@@ -46,6 +46,8 @@ save_replay = "Ctrl+Shift+F10"
 # Короткий откат.
 save_short = "Ctrl+Shift+F8"
 record = "Ctrl+Shift+F9"
+# Метка: этот момент видно в окне на ленте клипа.
+mark = "Ctrl+Shift+F7"
 
 [games]
 # Игра определяется сама: по окну на весь экран, по папке Steam и других магазинов, по файлам

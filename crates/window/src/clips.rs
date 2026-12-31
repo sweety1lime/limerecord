@@ -167,18 +167,23 @@ pub async fn clip_info(app: State<'_, App>, path: String) -> Result<Info> {
     background(move || info(&previews, &clip)).await
 }
 
-/// A picture from the middle, as JPEG.
+/// A picture from second `at`, or from the middle, as JPEG. Only the latter is kept.
 #[tauri::command]
-pub async fn clip_picture(app: State<'_, App>, path: String) -> Result<Response> {
+pub async fn clip_picture(app: State<'_, App>, path: String, at: Option<f64>) -> Result<Response> {
     let (previews, clip) = (app.paths.previews.clone(), app.clip(&path)?);
     background(move || {
         let middle = info(&previews, &clip)?.length / 2.0;
-        cached(&previews, &clip, "jpg", || {
+        let make = || {
             let mut ffmpeg = ffmpeg::command("ffmpeg.exe")?;
-            ffmpeg.args(["-ss", &middle.to_string(), "-i"]).arg(&clip);
+            let second = at.unwrap_or(middle).to_string();
+            ffmpeg.args(["-ss", &second, "-i"]).arg(&clip);
             ffmpeg.args(["-frames:v", "1", "-vf", "scale=720:-2", "-q:v", "4"]);
             ffmpeg::output(ffmpeg.args(["-c:v", "mjpeg", "-f", "image2pipe", "-"]))
-        })
+        };
+        match at {
+            Some(_) => make(),
+            None => cached(&previews, &clip, "jpg", make),
+        }
         .map(Response::new)
     })
     .await

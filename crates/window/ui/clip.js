@@ -1,8 +1,10 @@
 // One clip: watching it, choosing a piece on its tape, setting the volumes, sending it. All that
 // has to be said or asked about the clip stands on the white plate under the chosen piece.
 
-import { $, attempt, Channel, clock, colours, el, facts, info, invoke, key, note, percent, picture, size, stripes, title } from "./common.js";
+import { attempt, clock, colours, el, facts, info, invoke, key, note, percent, picture, size, stripes, title } from "./common.js";
 import { loudPlaces, piece } from "./loud.js";
+import { all, find, isSame, long as montageLong, put } from "./pieces.js";
+import { button, makePlate, makeSender, text } from "./plate.js";
 import { Player } from "./player.js";
 import { follow, readSettings } from "./recorder.js";
 
@@ -31,25 +33,26 @@ const PATIENCE = 1500;
 /** Where people shout, the best source first. */
 const VOICES = ["Голосовой чат", "Микрофон", "Игра"];
 
-const TARGETS = [
-  ["discord", "Discord", "Файл до 20 МБ, предел без подписки. Клавиша 1"],
-  ["telegram", "Telegram", "Играет на любом телефоне. Клавиша 2"],
-  ["full", "YouTube", "Видео остаётся как в записи и может начаться до 2 секунд раньше. Клавиша 3"],
-  ["vertical", "TikTok, Shorts", "Вертикальное видео. Сначала покажи, что в него войдёт. Клавиша 4"],
-];
-/** Where files are uploaded, not pasted. */
-const SITES = ["full", "vertical"];
+const TITLES = {
+  full: "Видео остаётся как в записи и может начаться до 2 секунд раньше. Клавиша 3",
+  vertical: "Вертикальное видео. Сначала покажи, что в него войдёт. Клавиша 4",
+};
 /** The shape of an upright video. */
 const UPRIGHT = 9 / 16;
 
 /** What was chosen in the clips looked at since the window has opened. */
 const remembered = new Map();
 
+/** Lets a clip open with this piece of it. */
+export function remember({ clip, from, to, volumes, across }) {
+  remembered.set(key(clip), { part: { from, to }, loudness: [...volumes], across });
+}
+
 /**
  * Shows a clip in `stage`. `whole` chooses all of it. `removed` is told when the file has gone, and
- * `reopen` when it has to be shown anew.
+ * `reopen` when it has to be shown anew. `go` leads to another page.
  */
-export function openClip(stage, clip, { whole, removed, reopen }) {
+export function openClip(stage, clip, { whole, removed, reopen, go }) {
   let touched = false;
   let closed = false;
   let playing = null;
@@ -66,65 +69,22 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     el("div", { className: "pair" }, el("button", { className: "plain", textContent: "Удалить", onclick: remove }), protect),
     volumes);
   const watching = el("div", { className: "watching" });
-  const plate = el("div", { className: "plate", "aria-live": "polite", hidden: true });
+  /** Puts the plate where it belongs. */
+  let place = () => {};
+  const plate = makePlate({ className: "plate" }, () => place());
   const bridge = el("div", { className: "bridge", hidden: true });
-  const under = el("div", { className: "under" }, watching, bridge, plate);
+  const under = el("div", { className: "under" }, watching, bridge, plate.element);
   const tape = el("section", { className: "cutting", "aria-label": "Клип" }, under);
   stage.append(el("div", { className: "watch" }, screen, side), tape);
 
-  // The plate
-  /** Puts the plate where it belongs. */
-  let place = () => {};
-  /** Set while the plate asks something: what to do with the answer. */
-  let answer = null;
-  /** What the question covers. */
-  let behind = [];
-  let exporting = false;
+  /** Makes videos, once the clip is known. */
+  let sender = null;
+  const settle = async () => !sender || sender.settle();
 
-  const text = (large, small) =>
-    el("span", { className: "words" }, el("b", { textContent: large }), small && el("span", {}, small));
-  const button = (large, small, onclick, properties = {}) =>
-    el("button", { onclick, ...properties }, el("b", { textContent: large }), small != null && el("span", { textContent: small }));
-
-  function show(...parts) {
-    const content = parts.filter(Boolean);
-    if (answer) return void (behind = content);
-    const focused = plate.contains(document.activeElement);
-    plate.replaceChildren(...content);
-    plate.hidden = false;
-    // A key pressed once too often must not throw away most of the clip.
-    if (focused) ($(".harmless", plate) ?? $("button:enabled", plate))?.focus();
-    place();
-  }
-
-  function ask(question, hint, yes, no) {
-    answer?.(false);
-    behind = [...plate.childNodes];
-    const before = document.activeElement;
-    return new Promise((resolve) => {
-      const buttons = [button(yes, null, () => answer(true)), button(no, null, () => answer(false))];
-      show(text(question, hint), ...buttons);
-      answer = (is) => {
-        answer = null;
-        if (behind.length) show(...behind);
-        else plate.hidden = true;
-        if (!is) before?.focus();
-        resolve(is);
-      };
-      buttons[0].focus();
-    });
-  }
-
-  /** Whether nothing is being made any more. */
-  async function settle() {
-    if (!exporting) return true;
-    if (!(await ask("Клип ещё готовится", "Бросить его?", "Бросить", "Продолжить"))) return false;
-    await invoke("export_cancel");
-    return true;
-  }
+  const isCollected = () => all().some((piece) => key(piece.clip) === key(clip));
 
   async function remove() {
-    if (!(await settle()) || !(await ask("Удалить клип?", "Он попадёт в корзину", "Удалить", "Отмена"))) return;
+    if (!(await settle()) || !(await plate.ask("Удалить клип?", isCollected() ? "Он попадёт в корзину и пропадёт из нарезки" : "Он попадёт в корзину", "Удалить", "Отмена"))) return;
     // It cannot be deleted while it is being read.
     await dispose();
     try {
@@ -171,16 +131,16 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
   return {
     touched: () => touched,
     async leave() {
-      answer?.(false);
+      plate.refuse();
       if (!(await settle())) return false;
       for (const kind of ["pointerdown", "keydown", "wheel"]) stage.removeEventListener(kind, touch, { capture: true });
       if (!closed) await dispose();
     },
     /** Takes back what the plate says. `false` if there is nothing to take back. */
     escape() {
-      if (answer) answer(false);
-      else if (playing?.isDone()) playing.choose();
-      else return false;
+      if (plate.refuse()) return true;
+      if (!playing?.isDone()) return false;
+      playing.choose();
       return true;
     },
   };
@@ -276,6 +236,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         tell();
         player.setVolume(index, loudness[index]);
         watchLane(index);
+        tellCollect();
       };
       slider.ondblclick = () => {
         slider.value = 100;
@@ -416,7 +377,8 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     /** The piece has moved. What came of the one before is over. */
     function changed() {
       if (framing) upright.textContent = uprightTitle();
-      else if (!choosing && !exporting) choose();
+      else if (!choosing && !sender.isBusy()) choose();
+      tellCollect();
       draw();
       clearTimeout(changed.timer);
       changed.timer = setTimeout(plan, 200);
@@ -514,16 +476,16 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
 
     place = () => {
       const wide = under.clientWidth;
-      if (!wide || plate.hidden) return;
+      if (!wide || plate.element.hidden) return;
       const stacked = getComputedStyle(under).flexDirection === "column";
       const left = decided ? Math.max(0, share(part.from) * wide - EDGE) : 0;
       const right = decided ? Math.min(wide, share(part.to) * wide + EDGE) : 0;
-      const own = plate.offsetWidth;
+      const own = plate.element.offsetWidth;
       const centred = (left + right - own) / 2;
       const flush = right - own + Math.max(0, wide - right - MARGIN);
       const least = stacked ? Math.max(0, Math.min(left, wide - own)) : watching.offsetWidth;
       const x = Math.max(0, Math.min(wide - own, Math.max(least, Math.min(centred, flush))));
-      plate.style.left = `${x}px`;
+      plate.element.style.left = `${x}px`;
       // Where the plate cannot be under the piece a line still leads to it.
       bridge.hidden = stacked || !decided || right <= 0 || left >= wide;
       const [begin, end] = [Math.min(left, x), Math.max(right, x + own)];
@@ -544,17 +506,36 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
 
     // Sending
     const long = el("span", { className: "long" });
-    const offers = TARGETS.map(([target, name, title]) => button(name, "\u00a0", () => (target === "vertical" ? askFrame() : send(target)), { title }));
     const uprightTitle = () => `Вертикально, ${clock(part.to - part.from)}`;
     const upright = el("b");
-    const make = button("Сделать", "\u00a0", () => send("vertical"));
+    const make = button("Сделать", "\u00a0", () => sender.send("vertical"));
+
+    // The montage
+    const collect = button("", "", () => {
+      const index = find(chosen());
+      if (index >= 0 && isSame(all()[index], chosen())) return void go("montage");
+      put(chosen());
+      tellCollect();
+    });
+    const chosen = () => ({ clip, ...part, volumes: [...loudness], across });
+    function tellCollect() {
+      const index = find(chosen());
+      const [large, small, title] = index < 0
+        ? ["В нарезку", `кусок ${all().length + 1}`, "Отложить кусок, чтобы собрать из нескольких одно видео. Клавиша 5"]
+        : isSame(all()[index], chosen())
+          ? ["В нарезке", `открыть, ${clock(montageLong())}`, "Кусок отложен. Открыть нарезку. Клавиша 5"]
+          : ["Заменить", `кусок ${index + 1}`, "Этот момент уже в нарезке. Поставить его туда таким, как сейчас. Клавиша 5"];
+      collect.firstChild.textContent = large;
+      collect.lastChild.textContent = small;
+      collect.title = title;
+    }
 
     /** Lets the user show on the video what an upright one is to have of it. */
     function askFrame() {
       choosing = false;
       setFraming(true);
       upright.textContent = uprightTitle();
-      show(el("span", { className: "words" }, upright, el("span", { textContent: "Поставь рамку на главное" })), make, button("Отмена", null, choose));
+      plate.show(el("span", { className: "words" }, upright, el("span", { textContent: "Поставь рамку на главное" })), make, button("Отмена", null, choose));
       // Not the button: the space bar is for watching.
       aim.focus();
     }
@@ -568,78 +549,35 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     function choose() {
       choosing = true;
       setFraming(false);
-      show(long, ...offers);
+      tellCollect();
+      plate.show(long, ...sender.offers, collect);
       plan();
     }
 
-    const order = (target) => ({ path: clip.path, from: part.from, to: part.to, volumes: loudness, target, across });
-
-    /** Tells what each place would get. */
-    let planned = 0;
-    async function plan() {
-      const mine = ++planned;
-      await Promise.all(TARGETS.map(async ([target], index) => {
-        const seconds = part.to - part.from;
-        const [words, fits] = await invoke("export_plan", { order: order(target) }).then(
-          ({ video, sound }) => [size(video ? ((video + sound) * seconds) / 8 : (clip.size * seconds) / length), true],
-          (error) => [String(error), false],
-        );
-        if (mine !== planned) return;
-        offers[index].disabled = !fits;
-        offers[index].lastChild.textContent = words;
-        if (target === "vertical") make.lastChild.textContent = words;
-      }));
-      if (mine === planned) place();
-    }
-
-    async function send(target) {
-      if (exporting || !decided) return;
-      const [, name] = TARGETS.find(([other]) => other === target);
-      const made = order(target);
-      exporting = true;
-      choosing = false;
-      setFraming(false);
-      player.stop();
-      let cancelled = false;
-      const doing = el("b");
-      const tell = (done) => (doing.textContent = `Делаю для ${name}: ${percent(done)}`);
-      tell(0);
-      const again = button("Ещё раз", null, choose, { className: "harmless" });
-      const progress = new Channel();
-      progress.onmessage = tell;
-      show(el("span", { className: "words" }, doing), button("Отменить", null, () => {
-        cancelled = true;
-        invoke("export_cancel");
-      }));
-      // Every percent read aloud would be too much, the result is worth it.
-      plate.ariaBusy = true;
-      try {
-        const { path, size: bytes, copied } = await invoke("export_run", { order: made, progress });
-        exporting = false;
-        plate.ariaBusy = false;
-        if (closed) return;
-        const reveal = el("button", { className: "plain", textContent: "Показать готовый файл", onclick: () => attempt(() => invoke("export_reveal", { path })) });
-        const copy = button("Скопировать", null, () => attempt(async () => {
-          await invoke("export_copy", { path });
-          note("Скопировано. Вставь клип в чат через Ctrl+V.");
-        }));
+    sender = makeSender(plate, {
+      order: (target) => ({ pieces: [{ path: clip.path, ...part, volumes: loudness, across }], target }),
+      choose,
+      titles: TITLES,
+      upright: askFrame,
+      asIs: (seconds) => (clip.size * seconds) / length,
+      planned: (target, words) => target === "vertical" && (make.lastChild.textContent = words),
+      started() {
+        choosing = false;
+        setFraming(false);
+        player.stop();
+      },
+      more({ pieces: [made] }) {
         const left = (clip.size * (made.to - made.from)) / length;
-        show(
-          text(`${copied ? "Скопировано" : "Готово"}, ${size(bytes)}`, copied && !SITES.includes(target) ? "Вставь в чат через Ctrl+V" : reveal),
-          copied ? null : copy,
-          clip.size - left > clip.size * WORTH ? button("Оставить только этот кусок", `Освободит ${size(clip.size - left)}`, () => leaveOnly(made)) : null,
-          again);
-      } catch (error) {
-        exporting = false;
-        plate.ariaBusy = false;
-        if (closed) return;
-        if (cancelled) choose();
-        else show(text("Клип не получился", String(error)), button("Повторить", null, () => send(target)), button("Закрыть", null, choose));
-      }
-    }
+        return clip.size - left > clip.size * WORTH
+          ? button("Оставить только этот кусок", `Освободит ${size(clip.size - left)}`, () => leaveOnly(made))
+          : null;
+      },
+      isGone: () => closed,
+    });
+    const plan = () => sender.plan().then(() => place());
 
     async function leaveOnly({ from, to }) {
-      show(text("Оставляю только кусок", "Прежний файл попадёт в корзину"));
+      plate.show(text("Оставляю только кусок", "Прежний файл попадёт в корзину"));
       // The file cannot be replaced while it is being read.
       await dispose();
       try {
@@ -715,8 +653,8 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       if (event.ctrlKey || event.altKey || event.metaKey) return;
       const target = event.target;
       const typing = target.matches("input, select");
-      const digit = /^(?:Digit|Numpad)([1-4])$/.exec(event.code)?.[1];
-      const offer = digit && choosing && !answer ? offers[digit - 1] : null;
+      const digit = /^(?:Digit|Numpad)([1-5])$/.exec(event.code)?.[1];
+      const offer = digit && decided && choosing && !plate.isAsking() ? [...sender.offers, collect][digit - 1] : null;
       const act = {
         Space: target.matches("button") ? null : toggle,
         ArrowLeft: typing ? null : () => jump(player.time - 5),
@@ -733,7 +671,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     document.addEventListener("keydown", keys);
     const watcher = new ResizeObserver(draw);
     watcher.observe(time);
-    watcher.observe(plate);
+    watcher.observe(plate.element);
     watcher.observe(screen);
     let frame = requestAnimationFrame(function step() {
       tick();
@@ -742,7 +680,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     watchLane(lane);
 
     playing = {
-      isDone: () => !choosing && !exporting,
+      isDone: () => !choosing && !sender.isBusy(),
       choose,
     };
     return async () => {

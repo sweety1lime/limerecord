@@ -84,6 +84,8 @@ button.plain:active { text-decoration-color: currentcolor; }
   position: absolute; top: 0; height: 76px; padding: 0 10px 0 20px; display: flex; align-items: center; gap: 6px;
   background: var(--chosen); color: var(--on-chosen); white-space: nowrap;
 }
+/* Under a montage it is the lower edge of the page */
+.plate.standing { position: sticky; top: auto; bottom: 0; height: auto; min-height: 76px; margin: auto -24px 0; padding: 10px 24px; flex-wrap: wrap; }
 .bridge { position: absolute; top: 0; height: 4px; background: var(--chosen); }
 .plate button { height: 56px; padding: 0 16px; background: var(--ground); color: var(--text); text-align: left; line-height: 1.15; }
 .plate button > * { display: block; }
@@ -129,6 +131,20 @@ kbd { display: block; font: 500 clamp(28px, 3.4vw, 44px)/1.1 var(--font); }
 .replay span { font-size: 22px; font-weight: 500; }
 .replay button { height: 56px; padding: 0 20px; }
 .empty footer { justify-content: space-between; align-items: center; }
+
+/* The pieces of a montage */
+.montage { min-height: 100%; padding: 0 24px; display: flex; flex-direction: column; }
+.montage .lead { max-width: 640px; padding-bottom: 20px; color: var(--quiet); }
+.pieces { margin: 0; padding: 0 0 20px; list-style: none; }
+.pieces li { padding: 14px 0; border-top: 1px solid var(--rule); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; }
+.pieces .tape, .pieces .tape:active { flex: 0 1 auto; min-width: 188px; max-width: 100%; height: 90px; padding: 0; display: flex; background: none; }
+.pieces .picture { flex: 0 0 160px; height: 90px; background: var(--raised); }
+.pieces img { display: block; width: 160px; height: 90px; object-fit: cover; }
+.pieces .band { flex: 1; min-width: 0; height: 90px; }
+.pieces .what { flex: 1 1 260px; }
+.pieces b { font-size: 20px; }
+.actions { margin-top: 4px; display: flex; gap: 20px; }
+.actions button:disabled { text-decoration: none; }
 
 /* All evenings and the settings */
 :is(.all, .settings) { padding: 0 24px 24px; }
@@ -184,7 +200,10 @@ select { height: var(--control); min-width: 280px; max-width: 100%; padding: 0 1
 /* As wide as "Смотреть", its time and the widest plate next to each other */
 @media (max-width: 943px) {
   .under { flex-direction: column; height: 152px; }
-  .plate { top: 76px; max-width: 100%; }
+  .plate { top: 76px; max-width: 100%; padding: 0 8px 0 16px; gap: 4px; }
+  .plate button:not(.plain) { padding: 0 11px; }
+  .long { min-width: 0; }
+  .plate.standing { max-width: none; }
 }
 
 /* With a contrast theme of Windows the colours are those of the user */

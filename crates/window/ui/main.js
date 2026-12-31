@@ -3,10 +3,11 @@
 import { $, attempt, invoke } from "./common.js";
 import * as evening from "./evening.js";
 import * as all from "./all.js";
+import * as montage from "./montage.js";
 import * as settings from "./settings.js";
 import { watch } from "./update.js";
 
-const PAGES = { evening, all, settings };
+const PAGES = { evening, all, montage, settings };
 
 let shown = null;
 let busy = false;

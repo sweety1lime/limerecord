@@ -332,6 +332,7 @@ mod tests {
             assert!(!is_from_recorder(name), "{name}");
         }
         assert!(is_export("Клатч (Discord)"));
+        assert!(is_export("Нарезка 2026-12-31 23-35-34 (Telegram)"));
         assert!(is_export("Откат 2026-12-24 15-30-12 (полное качество) 3"));
         assert!(!is_export("Клатч"));
         assert!(!is_export("Клатч 2"));

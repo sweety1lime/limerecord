@@ -1,6 +1,7 @@
 // All clips under the evenings they are from.
 
 import { $, attempt, band, clipCount, clock, el, evening, eveningName, hour, info, invoke, picture, size, title } from "./common.js";
+import { all as pieces } from "./pieces.js";
 
 /** How many clips are shown at first and with each click on "more". */
 const PAGE = 60;
@@ -18,6 +19,7 @@ export function open(place, go) {
   place.append(el("div", { className: "all" },
     el("header", {}, el("h1", { textContent: "Все вечера" }),
       el("nav", { "aria-label": "Разделы" },
+        pieces().length > 0 && el("button", { className: "plain", textContent: "Нарезка", onclick: () => go("montage") }),
         el("button", { className: "plain", textContent: "Настройки", onclick: () => go("settings") }),
         el("button", { className: "plain", textContent: "Вернуться к клипу", onclick: () => go("evening") }))),
     tools, days));

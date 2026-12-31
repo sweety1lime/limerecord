@@ -2,6 +2,7 @@
 
 import { attempt, band, clock, el, evening, eveningName, hour, info, invoke, key, note, spoken, title } from "./common.js";
 import { openClip } from "./clip.js";
+import { watchPieces } from "./pieces.js";
 import { controls, follow, ready, readSettings } from "./recorder.js";
 
 /** The clip looked at last, to come back to from the other pages. */
@@ -40,7 +41,12 @@ export function open(place, go, wanted = last) {
     unfollow.push(controls(buttons, options));
     return buttons;
   };
-  const bar = () => el("footer", {}, el("nav", { "aria-label": "Разделы" }, link("Все вечера", "all"), link("Настройки", "settings")), strip, corner());
+  const montage = () => {
+    const button = link("Нарезка", "montage");
+    unfollow.push(watchPieces((pieces) => (button.hidden = !pieces.length)));
+    return button;
+  };
+  const bar = () => el("footer", {}, el("nav", { "aria-label": "Разделы" }, link("Все вечера", "all"), el("div", { className: "pair" }, link("Настройки", "settings"), montage())), strip, corner());
 
   async function load() {
     if (document.hidden || busy || closed) return;
@@ -83,7 +89,7 @@ export function open(place, go, wanted = last) {
       if (!(await leave()) || closed) return;
       current = last = clip;
       stage.replaceChildren();
-      shown = openClip(stage, clip, { ...options, removed, reopen });
+      shown = openClip(stage, clip, { ...options, removed, reopen, go });
     } finally {
       busy = false;
     }

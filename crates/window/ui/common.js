@@ -127,11 +127,12 @@ export function info(clip, later = false) {
 
 const pictures = new Map();
 
-export function picture(clip) {
-  const id = key(clip);
+/** A picture from the middle of a clip, or from another second. */
+export function picture(clip, at = null) {
+  const id = `${key(clip)}|${at}`;
   if (!pictures.has(id)) {
     const asked = queue(async () => {
-      const bytes = new Uint8Array(await invoke("clip_picture", { path: clip.path }));
+      const bytes = new Uint8Array(await invoke("clip_picture", { path: clip.path, at }));
       let text = "";
       for (let i = 0; i < bytes.length; i += 8192) {
         text += String.fromCharCode(...bytes.subarray(i, i + 8192));

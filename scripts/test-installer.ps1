@@ -68,11 +68,13 @@ try {
     Assert (Wait-Until { [Recorder]::State -band 1 } 20) "the recorder runs"
     Start-Process "$folder\limerecord-window.exe"
     Assert (Wait-Until { [Recorder]::HasWindow } 30) "the window opens"
+    $window = (Get-Process limerecord-window | Sort-Object StartTime | Select-Object -First 1).Id
     $first = (Get-Process limerecord | Sort-Object StartTime | Select-Object -First 1).Id
 
-    Assert ((Invoke-Setup $Setup "/S") -eq 0) "it updates while it runs"
+    Assert ((Invoke-Setup $Setup "/S", "/WINDOW") -eq 0) "it updates while it runs"
     Assert (-not (Get-Process -Id $first -ErrorAction SilentlyContinue)) "the old recorder is gone"
-    Assert (-not (Get-Process limerecord-window -ErrorAction SilentlyContinue)) "the old window is gone"
+    Assert (-not (Get-Process -Id $window -ErrorAction SilentlyContinue)) "the old window is gone"
+    Assert (Wait-Until { [Recorder]::HasWindow } 30) "the window opens again"
     Assert (Wait-Until { [Recorder]::State -band 1 } 20) "the recorder runs again"
 
     Set-ItemProperty $run LimeRecord "`"$folder\limerecord.exe`""

@@ -52,7 +52,11 @@ const ENCODERS: [Encoder; 5] = [
 
 /// A program from FFmpeg, quiet and behind everything else the computer does.
 pub fn command(program: &str) -> Result<Command> {
-    let path = paths::beside(program).map_err(|e| e.to_string())?;
+    let mut path = paths::beside(program).map_err(|e| e.to_string())?;
+    if cfg!(test) {
+        // Tests lie in a folder of their own beside the programs.
+        path = path.with_file_name("..").join(program);
+    }
     let mut command = Command::new(path);
     command
         .creation_flags((CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS).0)
@@ -102,6 +106,11 @@ pub fn start(command: &mut Command) -> Result<Child> {
 
 /// Runs a program to its end and returns what it prints.
 pub fn output(command: &mut Command) -> Result<Vec<u8>> {
+    output_and_messages(command).map(|(out, _)| out)
+}
+
+/// The same with what it says besides, which `-v` makes more than errors.
+pub fn output_and_messages(command: &mut Command) -> Result<(Vec<u8>, String)> {
     let mut child = start(command.stderr(Stdio::piped()))?;
     let (mut out, mut errors) = (Vec::new(), String::new());
     let mut stderr = child.stderr.take().expect("it is piped");
@@ -113,7 +122,7 @@ pub fn output(command: &mut Command) -> Result<Vec<u8>> {
     });
     let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
-        Ok(out)
+        Ok((out, errors))
     } else {
         Err(last_line(&errors))
     }

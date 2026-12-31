@@ -14,7 +14,7 @@ use tauri::ipc::Response;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::ffmpeg::{self, Info};
-use crate::{App, Result, background, shell};
+use crate::{App, Result, background, is_hidden, shell};
 
 /// Folder for what has been made ready to send. It is not listed among the clips.
 pub const EXPORTS: &str = "Для отправки";
@@ -227,6 +227,61 @@ fn waves(clip: &Path, info: &Info) -> Result<Vec<u8>> {
     Ok(peaks.into_iter().map(height).collect())
 }
 
+/// The picture that colours are taken from. Its shape does not matter.
+const SMALL: (usize, usize) = (16, 9);
+
+/// The colours of a clip, one for each keyframe: the second it begins at as a 32-bit float, then
+/// red, green, blue and an empty byte.
+#[tauri::command]
+pub async fn clip_colours(app: State<'_, App>, path: String) -> Result<Response> {
+    let (previews, clip) = (app.paths.previews.clone(), app.clip(&path)?);
+    background(move || cached(&previews, &clip, "colours", || colours(&clip)).map(Response::new))
+        .await
+}
+
+fn colours(clip: &Path) -> Result<Vec<u8>> {
+    let (width, height) = SMALL;
+    let mut ffmpeg = ffmpeg::command("ffmpeg.exe")?;
+    // Only keyframes are read from the disk at all: that alone makes it three times as fast.
+    ffmpeg.args(["-v", "info", "-nostats", "-discard:v", "nokey"]);
+    ffmpeg.args(["-skip_frame", "nokey", "-i"]).arg(clip);
+    let filter = format!("scale={width}:{height}:flags=area,showinfo=checksum=0");
+    ffmpeg.args(["-map", "0:v:0", "-vf", &filter]);
+    ffmpeg.args(["-fps_mode", "passthrough", "-pix_fmt", "rgb24"]);
+    let (pictures, messages) = ffmpeg::output_and_messages(ffmpeg.args(["-f", "rawvideo", "-"]))?;
+    let pictures = pictures.chunks_exact(width * height * 3);
+    let stripes = times(&messages).zip(pictures).flat_map(|(time, picture)| {
+        let [red, green, blue] = colour(picture);
+        let [a, b, c, d] = time.to_le_bytes();
+        [a, b, c, d, red, green, blue, 0]
+    });
+    Ok(stripes.collect())
+}
+
+/// The seconds that the filter `showinfo` tells for each picture.
+fn times(messages: &str) -> impl Iterator<Item = f32> {
+    messages.lines().filter_map(|line| {
+        let (_, time) = line.split_once(" pts_time:")?;
+        time.split_whitespace().next()?.parse().ok()
+    })
+}
+
+/// One colour for a picture. The plain average of a game is nearly always a greyish brown, so
+/// that lively points count for more.
+fn colour(picture: &[u8]) -> [u8; 3] {
+    let (mut sum, mut total) = ([0.0; 3], 0.0);
+    for point in picture.as_chunks::<3>().0 {
+        let (low, high) = (point.iter().min(), point.iter().max());
+        let lively = f32::from(high.unwrap_or(&0) - low.unwrap_or(&0)) / 255.0;
+        let weight = 0.02 + lively * lively;
+        for (sum, part) in sum.iter_mut().zip(point) {
+            *sum += f32::from(*part) * weight;
+        }
+        total += weight;
+    }
+    sum.map(|sum| (sum / f32::max(total, f32::MIN_POSITIVE)).round() as u8)
+}
+
 /// A filter that puts the lanes next to each other as channels of one sound, `[out]`, each one
 /// first going through `each`.
 pub fn side_by_side(info: &Info, each: &str) -> String {
@@ -258,7 +313,15 @@ pub fn fill(source: &mut impl Read, block: &mut [u8]) -> io::Result<usize> {
 #[tauri::command]
 pub async fn clip_delete(app: State<'_, App>, path: String) -> Result<()> {
     let clip = app.clip(&path)?;
-    background(move || shell::recycle(&clip)).await
+    background(move || discard(&clip)).await
+}
+
+/// Puts a clip into the recycle bin. Tests do not fill that of whoever runs them.
+pub fn discard(clip: &Path) -> Result<()> {
+    if is_hidden() {
+        return fs::remove_file(clip).map_err(|e| e.to_string());
+    }
+    shell::recycle(clip)
 }
 
 #[tauri::command]
@@ -280,6 +343,24 @@ pub async fn clips_open(app: State<'_, App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lively_point_outweighs_many_dull_ones() {
+        let mut picture = [[90, 80, 70]; 9];
+        assert_eq!(colour(picture.as_flattened()), [90, 80, 70]);
+        picture[4] = [255, 40, 0];
+        let [red, green, blue] = colour(picture.as_flattened());
+        assert!(red > 220 && green < 60 && blue < 30, "{red} {green} {blue}");
+        assert_eq!(colour(&[]), [0, 0, 0]);
+    }
+
+    #[test]
+    fn times_are_read_from_what_ffmpeg_says() {
+        let messages = "Input #0, mov, from 'a pts_time.mp4':\n\
+            [Parsed_showinfo_1 @ 0] n:   0 pts:      0 pts_time:0       duration: 256\n\
+            [Parsed_showinfo_1 @ 0] n:   1 pts:  30208 pts_time:1.966667 duration: 256\n";
+        assert!(times(messages).eq([0.0, 1.966_667]));
+    }
 
     #[test]
     fn clips_are_found_in_the_folders_of_games() {

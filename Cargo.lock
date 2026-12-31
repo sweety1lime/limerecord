@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-bindgen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bindgen",
 ]
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "limerecord"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "limerecord-common",
  "limerecord-engine",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "limerecord-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "toml_edit",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "limerecord-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "limerecord-ffmpeg-sys",
@@ -1834,14 +1834,14 @@ dependencies = [
 
 [[package]]
 name = "limerecord-ffmpeg-sys"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "find-msvc-tools",
 ]
 
 [[package]]
 name = "limerecord-window"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "limerecord-common",
  "serde",

@@ -95,11 +95,8 @@ fn plan(info: &Info, order: &Order) -> Result<Plan> {
     let room = room - sound as f64;
     if room < LEAST {
         let longest = limit as f64 * 8.0 * 0.95 / (LEAST + sound as f64);
-        let (minutes, seconds) = (longest as u64 / 60, longest as u64 % 60);
-        return Err(format!(
-            "В {} МБ помещается не больше {minutes} мин {seconds} с. Выбери кусок короче.",
-            limit / 1_000_000
-        ));
+        // Short enough for the button of the place it does not fit.
+        return Err(format!("длиннее {} минут", longest as u64 / 60));
     }
     let shape = info.width as f64 / info.height as f64;
     let pixels = |height: u32, fps: f64| height as f64 * height as f64 * shape * fps;
@@ -276,7 +273,7 @@ fn export(
 }
 
 /// The last keyframe at or before a second.
-fn keyframe(clip: &Path, second: f64) -> Result<f64> {
+pub fn keyframe(clip: &Path, second: f64) -> Result<f64> {
     let interval = format!("{second}%+#1");
     let mut ffprobe = ffmpeg::command("ffprobe.exe")?;
     ffprobe.args(["-select_streams", "v:0", "-read_intervals", &interval]);
@@ -404,10 +401,7 @@ mod tests {
         assert_eq!(size(200.0), (480, 30.0));
         assert_eq!(size(300.0), (360, 30.0));
         let error = planned(600.0, Target::Discord).unwrap_err();
-        assert!(
-            error.contains("20 МБ помещается не больше 6 мин"),
-            "{error}"
-        );
+        assert_eq!(error, "длиннее 6 минут");
     }
 
     #[test]

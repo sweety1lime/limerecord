@@ -29,13 +29,18 @@ pub const WM_STATE: u32 = WM_APP + 5;
 pub enum Action {
     SaveReplay = 1,
     ToggleRecording = 2,
+    SaveShort = 8,
 }
 
 impl Action {
     pub fn from_number(number: usize) -> Option<Self> {
-        [Action::SaveReplay, Action::ToggleRecording]
-            .into_iter()
-            .find(|action| *action as usize == number)
+        [
+            Action::SaveReplay,
+            Action::ToggleRecording,
+            Action::SaveShort,
+        ]
+        .into_iter()
+        .find(|action| *action as usize == number)
     }
 }
 
@@ -48,15 +53,19 @@ pub struct State {
     /// Whether it is.
     pub ready: bool,
     pub recording: bool,
+    /// For how long.
+    pub seconds: u32,
 }
+
+/// Where the seconds begin in the number that a state travels as.
+const SECONDS: usize = 8;
 
 impl State {
     pub fn to_number(self) -> usize {
-        [self.running, self.wanted, self.ready, self.recording]
-            .into_iter()
-            .enumerate()
-            .map(|(bit, on)| (on as usize) << bit)
-            .sum()
+        let flags = [self.running, self.wanted, self.ready, self.recording];
+        let flags = flags.into_iter().enumerate();
+        flags.map(|(bit, on)| (on as usize) << bit).sum::<usize>()
+            | (self.seconds as usize) << SECONDS
     }
 
     fn from_number(number: usize) -> Self {
@@ -66,6 +75,7 @@ impl State {
             wanted: bit(1),
             ready: bit(2),
             recording: bit(3),
+            seconds: (number >> SECONDS) as u32,
         }
     }
 }
@@ -121,7 +131,8 @@ mod tests {
 
     #[test]
     fn states_survive_the_way() {
-        for number in 0..16 {
+        let hours = (30 * 60 * 60) << SECONDS;
+        for number in (0..16).chain(hours..hours + 16) {
             assert_eq!(State::from_number(number).to_number(), number);
         }
     }

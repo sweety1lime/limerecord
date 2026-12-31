@@ -24,6 +24,8 @@ pub struct Paths {
     pub buffer: PathBuf,
     /// Pictures and lengths of the clips in the list.
     pub previews: PathBuf,
+    /// What GitHub said about new versions, and their installer.
+    pub updates: PathBuf,
     /// Given with `--data`.
     folder: Option<PathBuf>,
 }
@@ -49,6 +51,7 @@ impl Paths {
             log: local.join("log.txt"),
             buffer: local.join("buffer"),
             previews: local.join("previews"),
+            updates: local.join("updates"),
             folder,
         };
         if fs::metadata(&paths.log).is_ok_and(|m| m.len() > LOG_LIMIT) {

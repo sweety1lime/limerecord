@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::{State, WebviewWindow};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
-use crate::{App, Result, background, shell};
+use crate::{App, Result, background, shell, update};
 
 #[derive(Serialize)]
 pub struct Page {
@@ -20,6 +20,7 @@ pub struct Page {
     /// What is wrong with the file; `settings` are then the usual ones.
     error: Option<String>,
     autostart: bool,
+    version: String,
     /// Where the clips go when no folder is set.
     usual_folder: String,
     /// In the order the recorder counts them.
@@ -39,6 +40,7 @@ pub async fn settings_read(app: State<'_, App>) -> Result<Page> {
             settings,
             error,
             autostart: autostart::is_enabled(),
+            version: update::version(),
             usual_folder: paths::clips(&Settings::default()).display().to_string(),
             monitors,
             encoders,

@@ -105,7 +105,8 @@ export class Player {
       const buffer = media.addSourceBuffer(TYPE);
       buffer.timestampOffset = time;
       this.video.currentTime = time;
-      this.target = null;
+      // By now there may be another jump, which has not begun its stream yet.
+      if (this.target === time) this.target = null;
       if (this.wanted) this.play();
       await Promise.all([this.fetchVideo(run, id, media, buffer), this.fetchSound(run, id, time)]);
     } catch (error) {

@@ -101,6 +101,11 @@ pub fn open(path: &Path) -> Result<()> {
     run(&HSTRING::from(path), PCWSTR::null())
 }
 
+/// Opens a page in the browser.
+pub fn browse(address: &str) -> Result<()> {
+    run(&address.into(), PCWSTR::null())
+}
+
 /// Windows has no program for .toml files by default.
 pub fn edit(path: &Path) -> Result<()> {
     let argument = HSTRING::from(format!("\"{}\"", path.display()));

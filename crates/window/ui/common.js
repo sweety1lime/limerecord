@@ -12,7 +12,7 @@ export function el(tag, properties = {}, ...children) {
     if (name in element && name !== "list") element[name] = value;
     else element.setAttribute(name, value);
   }
-  element.append(...children.flat().filter((child) => child != null));
+  element.append(...children.flat().filter((child) => child != null && child !== false));
   return element;
 }
 
@@ -32,18 +32,6 @@ export async function attempt(work) {
   } catch (error) {
     note(String(error));
   }
-}
-
-/** Asks a yes-or-no question. Escape means no. */
-export function ask(question, yes) {
-  const dialog = $("#ask");
-  $("p", dialog).textContent = question;
-  $("button", dialog).textContent = yes;
-  dialog.returnValue = "no";
-  dialog.showModal();
-  return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"), { once: true });
-  });
 }
 
 const two = (number) => String(number).padStart(2, "0");
@@ -66,38 +54,56 @@ export function size(bytes) {
   return `${mega.toLocaleString("ru", { maximumFractionDigits: mega < 10 ? 1 : 0 })}\u00a0МБ`;
 }
 
-export function day(time) {
-  const date = new Date(time);
-  const midnight = new Date().setHours(0, 0, 0, 0);
-  const days = Math.round((midnight - new Date(time).setHours(0, 0, 0, 0)) / 864e5);
+/** 300 -> "5 минут", 30 -> "30 секунд", as after «сохранить». */
+export function spoken(seconds) {
+  const [number, one, few, many] = seconds >= 60 && seconds % 30 === 0
+    ? [seconds / 60, "минуту", "минуты", "минут"]
+    : [seconds, "секунду", "секунды", "секунд"];
+  const word = { one, few, many, other: few }[new Intl.PluralRules("ru").select(number)];
+  return `${number.toLocaleString("ru")} ${word}`;
+}
+
+/** "5 клипов" */
+export function clipCount(number) {
+  const word = { one: "клип", few: "клипа", many: "клипов" }[new Intl.PluralRules("ru").select(number)];
+  return `${number} ${word}`;
+}
+
+/** An evening does not end at midnight but at six in the morning. */
+const NIGHT = 6 * 36e5;
+const midnight = (time) => new Date(time).setHours(0, 0, 0, 0);
+/** The day an evening belongs to, the same number for all its clips. */
+export const evening = (time) => midnight(time - NIGHT);
+
+function dayName(day, today) {
+  const days = Math.round((today - day) / 864e5);
   if (days === 0) return "Сегодня";
   if (days === 1) return "Вчера";
-  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
-  return date.toLocaleDateString("ru", { day: "numeric", month: "long", year });
+  const year = new Date(day).getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return new Date(day).toLocaleDateString("ru", { day: "numeric", month: "long", year }).replace(" г.", "");
 }
+
+export const eveningName = (time) => dayName(evening(time), evening(Date.now()));
 
 export const hour = (time) =>
   new Date(time).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
 
-/**
- * What is written large and what goes under it. "Откат 2026-12-24 15-30-12" is just an "Откат", so
- * its game comes first; a clip that got a name of its own is known by that.
- */
-export function names(clip) {
-  const kind = /^(Откат|Запись) \d{4}-\d\d-\d\d \d\d-\d\d-\d\d( \(\d+\))?$/.exec(clip.name)?.[1];
-  if (!clip.game) return [kind ?? clip.name, ""];
-  return kind ? [clip.game, kind] : [clip.name, clip.game];
-}
+/** Whether a clip has a name of its own and not the one that the recorder gives. */
+const isNamed = (clip) => !/^(Откат|Запись) \d{4}-\d\d-\d\d \d\d-\d\d-\d\d( \(\d+\))?$/.test(clip.name);
 
-/** "Откат, сегодня в 22:41, 812 МБ" */
+/** A clip that got a name of its own is known by that, any other by its game. */
+export const title = (clip) => (clip.game && !isNamed(clip) ? clip.game : clip.name);
+
+/** "Сегодня в 22:41, 812 МБ", with the game in front if the title does not tell it. */
 export function facts(clip) {
-  const [, second] = names(clip);
-  const when = `${day(clip.time)} в ${hour(clip.time)}, ${size(clip.size)}`;
-  return second ? `${second}, ${when[0].toLowerCase()}${when.slice(1)}` : when;
+  const day = dayName(midnight(clip.time), midnight(Date.now()));
+  const when = `${day} в ${hour(clip.time)}, ${size(clip.size)}`;
+  return clip.game && isNamed(clip) ? `${clip.game}, ${when[0].toLowerCase()}${when.slice(1)}` : when;
 }
 
 const infos = new Map();
-const key = (clip) => `${clip.path}|${clip.time}|${clip.size}`;
+/** A clip that has changed is a different one. */
+export const key = (clip) => `${clip.path}|${clip.time}|${clip.size}`;
 
 /**
  * Length, size of the picture and tracks. `later` lets everything else go first. Failures are not
@@ -130,6 +136,49 @@ export function picture(clip) {
     asked.catch(() => pictures.delete(id));
   }
   return pictures.get(id);
+}
+
+const palettes = new Map();
+
+/** The colours of a clip: how many there are, the second each begins at, and how CSS writes it. */
+export function colours(clip, later = false) {
+  const id = key(clip);
+  if (!palettes.has(id)) {
+    const asked = queue(async () => {
+      const bytes = await invoke("clip_colours", { path: clip.path });
+      const [times, parts] = [new Float32Array(bytes), new Uint8Array(bytes)];
+      return {
+        count: parts.length / 8,
+        at: (i) => times[i * 2],
+        css: (i) => `rgb(${parts[i * 8 + 4]} ${parts[i * 8 + 5]} ${parts[i * 8 + 6]})`,
+      };
+    }, later);
+    palettes.set(id, asked);
+    asked.catch(() => palettes.delete(id));
+  }
+  return palettes.get(id);
+}
+
+/** Paints the colours between two seconds of a clip side by side, `wide` pixels in all. */
+export function stripes(paint, colours, length, from, to, wide, high) {
+  const place = (second) => Math.round(((second - from) / (to - from)) * wide);
+  for (let i = 0; i < colours.count; i++) {
+    const [begin, end] = [i ? colours.at(i) : 0, i + 1 < colours.count ? colours.at(i + 1) : length];
+    if (end <= from || begin >= to) continue;
+    const [left, right] = [Math.max(0, place(begin)), Math.min(wide, place(end))];
+    paint.fillStyle = colours.css(i);
+    paint.fillRect(left, 0, right - left, high);
+  }
+}
+
+/** A whole clip as a small band of colours. Its size comes from the styles. */
+export function band(clip) {
+  const canvas = el("canvas", { className: "band", width: 600, height: 1, "aria-hidden": true });
+  Promise.all([info(clip, true), colours(clip, true)]).then(
+    ([{ length }, colours]) => stripes(canvas.getContext("2d"), colours, length, 0, length, canvas.width, 1),
+    () => {},
+  );
+  return canvas;
 }
 
 // Two at a time, so that a long list does not start a program for every clip in it.

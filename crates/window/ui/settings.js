@@ -1,9 +1,10 @@
 // The settings. They are written when the user says so and not at every change, because most of
 // them begin the replay anew.
 
-import { ask, attempt, el, invoke, note, size } from "./common.js";
-import { readMinutes } from "./main.js";
+import { attempt, el, invoke, note, size } from "./common.js";
 import { programs } from "./programs.js";
+import { readSettings } from "./recorder.js";
+import { look } from "./update.js";
 
 const KEYS = { ControlLeft: 1, ControlRight: 1, ShiftLeft: 1, ShiftRight: 1, AltLeft: 1, AltRight: 1, MetaLeft: 1, MetaRight: 1 };
 
@@ -18,20 +19,24 @@ function keyName(code) {
     /^(F\d+|Insert|Delete|Home|End|PageUp|PageDown|PrintScreen|ScrollLock|Pause)$/.exec(code)?.[1];
 }
 
-export function open(place) {
+export function open(place, go) {
   const root = el("form", { className: "settings", onsubmit: (event) => event.preventDefault() });
-  root.append(el("p", { className: "wait", textContent: "Читаю настройки" }));
+  const link = (text, page) => el("button", { type: "button", className: "plain", textContent: text, onclick: () => go(page) });
+  const header = el("header", {}, el("h1", { textContent: "Настройки" }),
+    el("nav", { "aria-label": "Разделы" }, link("Все вечера", "all"), link("Вернуться к клипу", "evening")));
+  const content = el("div", {}, el("p", { className: "wait", textContent: "Читаю настройки" }));
+  root.append(header, content);
   place.append(root);
-  let changed = () => false;
-  const load = () => invoke("settings_read").then(
-    (page) => (changed = build(root, page, load)),
-    (error) => root.replaceChildren(el("div", { className: "sheet" }, el("h1", { textContent: "Настройки" }),
-      el("div", { className: "problem" }, el("p", { className: "name", textContent: "Настройки не читаются" }), el("p", { textContent: String(error) })))),
+  let leave = () => true;
+  const load = () => readSettings().then(
+    (page) => (leave = build(content, page, load)),
+    (error) => content.replaceChildren(problem(String(error))),
   );
   load();
-  return async () => !changed() || (await ask("Изменения не сохранены. Выйти без них?", "Выйти без сохранения"));
+  return { leave: () => leave(), escape: () => go("evening") };
 }
 
+/** Returns what to do when the page is left. */
 function build(root, page, reload) {
   const { settings, monitors, encoders } = page;
   // Their order means nothing, but it would look like a change.
@@ -39,40 +44,54 @@ function build(root, page, reload) {
   const saved = JSON.stringify([settings, page.autostart]);
   const now = structuredClone(settings);
   let autostart = page.autostart;
-
-  const save = el("button", { type: "button", className: "main", textContent: "Сохранить настройки" });
-  const cancel = el("button", { type: "button", textContent: "Вернуть как было", onclick: reload });
-  const bar = el("div", { className: "savebar", hidden: true }, el("span", { textContent: "Изменения ещё не сохранены" }), save, cancel);
   const isChanged = () => JSON.stringify([now, autostart]) !== saved;
 
+  // The bar at the bottom. It is there only while something has changed.
+  const action = (text, onclick) => el("button", { type: "button", textContent: text, onclick });
+  const words = el("span");
+  const bar = el("div", { className: "savebar", hidden: true });
+  const save = action("Сохранить", store);
+  const cancel = action("Вернуть как было", reload);
   function changed() {
     bar.hidden = !isChanged();
+    words.textContent = "Изменения ещё не сохранены";
+    bar.replaceChildren(words, save, cancel);
   }
 
-  save.onclick = () => attempt(async () => {
+  async function store() {
     save.disabled = true;
     try {
       await invoke("settings_save", { settings: now, autostart });
+    } catch (error) {
+      words.textContent = String(error);
+      return false;
     } finally {
       save.disabled = false;
     }
     note("Настройки сохранены.");
-    readMinutes();
-    reload();
-  });
+    await reload();
+    return true;
+  }
 
-  /** A square in the colour of a sound track. */
-  const square = (track) => el("span", { className: `square ${track}`, "aria-hidden": true });
-  const small = (text) => el("span", { className: "hint", textContent: text });
-  const check = (text, hint, value, set, track) => {
-    const box = el("input", { type: "checkbox", checked: value, onchange: () => { set(box.checked); changed(); } });
-    return el("label", { className: "check" }, box, el("span", {}, el("span", { className: "name" }, track && square(track), text), small(hint)));
-  };
-  const field = (text, hint, control, track) =>
-    el("label", {}, el("span", { className: "name" }, track && square(track), text), control, hint && small(hint));
-  /** For things that are not one control, which a label could belong to. */
-  const group = (text, hint, ...content) =>
-    el("div", { role: "group", "aria-label": text }, el("span", { className: "name", textContent: text }), ...content, hint);
+  function leave() {
+    if (!isChanged()) return true;
+    return new Promise((resolve) => {
+      words.textContent = "Сохранить изменения?";
+      const first = action("Сохранить", async () => {
+        const done = await store();
+        if (!done) bar.replaceChildren(words, save, cancel);
+        resolve(done);
+      });
+      bar.replaceChildren(words, first,
+        action("Не сохранять", () => resolve(true)),
+        action("Остаться", () => { changed(); resolve(false); }));
+      first.focus();
+    });
+  }
+
+  const row = (text, hint, control) =>
+    el("div", { className: "row" },
+      el("div", { className: "what" }, el("b", { textContent: text }), hint && el("div", { className: "hint" }, hint)), control);
 
   /** The file may have a value that is not offered here. */
   const all = (options, value) => {
@@ -81,35 +100,41 @@ function build(root, page, reload) {
     return typeof value === "number" ? more.sort(([one], [other]) => one - other) : more;
   };
   /** A few short options in a row. */
-  const buttons = (options, value, set) => {
-    const row = el("div", { className: "choices" }, all(options, value).map(([value, text]) =>
-      el("button", { type: "button", textContent: text, value, onclick: (event) => { press(event.currentTarget); set(value); changed(); } })));
-    const press = (pressed) => {
-      for (const button of row.children) button.ariaPressed = String(button === pressed);
-    };
-    press([...row.children].find((button) => button.value === String(value)));
-    return row;
-  };
-  /** Many or long options. */
-  const list = (options, value, set) => {
+  const choice = (name, options, value, set) => {
     const offered = all(options, value);
-    const select = el("select", {}, offered.map(([value, text]) => el("option", { value, textContent: text })));
+    const press = (chosen) => buttons.forEach((button, index) => (button.ariaPressed = String(offered[index][0] === chosen)));
+    const buttons = offered.map(([value, text]) =>
+      el("button", { type: "button", textContent: text, onclick: () => { press(value); set(value); changed(); } }));
+    press(value);
+    return el("div", { className: "choice", role: "group", "aria-label": name }, buttons);
+  };
+  const either = (name, value, set, yes = "Да", no = "Нет") => choice(name, [[true, yes], [false, no]], value, set);
+  /** Many or long options. */
+  const list = (name, options, value, set) => {
+    const offered = all(options, value);
+    const select = el("select", { "aria-label": name }, offered.map(([value, text]) => el("option", { value, textContent: text })));
     select.value = value;
     select.onchange = () => { set(offered[select.selectedIndex][0]); changed(); };
     return select;
   };
-  const names = (value, set) => {
-    const area = el("textarea", { value: value.join("\n"), rows: 3, spellcheck: false });
-    area.oninput = () => { set(area.value.split("\n").map((name) => name.trim()).filter(Boolean)); changed(); };
-    return area;
-  };
+  const wide = (text, onclick) => el("button", { type: "button", className: "wide", textContent: text, onclick });
   const hotkey = (text, name) => {
-    const button = el("button", { type: "button", className: "keys", textContent: now.hotkeys[name] });
-    const rest = () => { button.classList.remove("waiting"); button.textContent = now.hotkeys[name]; };
-    button.onclick = () => { button.classList.add("waiting"); button.textContent = "Нажми новые клавиши"; };
+    const button = wide(now.hotkeys[name]);
+    button.ariaLabel = `${text}: ${now.hotkeys[name]}`;
+    const isWaiting = () => button.classList.contains("dashed");
+    const rest = () => {
+      button.classList.remove("dashed");
+      button.textContent = now.hotkeys[name];
+      button.ariaLabel = `${text}: ${now.hotkeys[name]}`;
+    };
+    button.onclick = () => {
+      button.classList.add("dashed");
+      button.textContent = button.ariaLabel = "Нажми новые клавиши";
+      button.focus();
+    };
     button.onblur = rest;
     button.onkeydown = (event) => {
-      if (!button.classList.contains("waiting") || event.code === "Tab") return;
+      if (!isWaiting() || event.code === "Tab") return;
       event.preventDefault();
       event.stopPropagation();
       if (event.code === "Escape") return rest();
@@ -123,75 +148,88 @@ function build(root, page, reload) {
       rest();
       changed();
     };
-    return field(text, null, button);
+    return row(text, null, button);
   };
 
-  const folder = el("input", { type: "text", value: now.files.folder, placeholder: page.usual_folder, spellcheck: false, "aria-label": "Папка для откатов и записей" });
-  folder.oninput = () => { now.files.folder = folder.value.trim(); changed(); };
-  const pick = el("button", { type: "button", textContent: "Выбрать" });
-  pick.onclick = () => attempt(async () => {
+  const room = el("span");
+  const measure = () => {
+    const { enabled, minutes } = now.replay;
+    room.textContent = enabled
+      ? `Хранится ${minutes > IN_MEMORY ? "на диске" : "в памяти"} и занимает до ${size(minutes * MINUTE)}.`
+      : "Последние минуты не хранятся, есть только запись по команде.";
+  };
+  measure();
+  const OFF = 0;
+  const minutes = [[OFF, "Выключен"], ...[0.5, 1, 2, 3, 5, 10, 15, 20].map((value) => [value, value.toLocaleString("ru")])];
+  const setMinutes = (value) => {
+    now.replay.enabled = value !== OFF;
+    if (value !== OFF) now.replay.minutes = value;
+    measure();
+  };
+  const plain = (values) => values.map((value) => [value, String(value)]);
+  const screens = [[0, "Главный"], ...monitors.map((text, index) => [index + 1, `${index + 1}: ${text}`])];
+
+  const folder = el("span");
+  const tellFolder = () => (folder.textContent = `${now.files.folder || page.usual_folder}, внутри у каждой игры своя.`);
+  tellFolder();
+  const pick = () => attempt(async () => {
     const path = await invoke("settings_folder");
-    if (path) { folder.value = path; folder.oninput(); }
+    if (!path) return;
+    now.files.folder = path;
+    tellFolder();
+    changed();
   });
 
-  const room = small("");
-  const measure = (minutes) =>
-    (room.textContent = `Хранится ${minutes > IN_MEMORY ? "на диске" : "в памяти"} и занимает до ${size(minutes * MINUTE)}.`);
-  measure(now.replay.minutes);
-  const minutes = [0.5, 1, 2, 3, 5, 10, 15, 20].map((value) => [value, value.toLocaleString("ru")]);
-  const length = buttons(minutes, now.replay.minutes, (value) => { now.replay.minutes = value; measure(value); });
-  length.classList.add("digits");
-  const seconds = [15, 30, 60, 90, 120].map((value) => [value, String(value)]);
-  const rates = [30, 60, 120, 144].map((value) => [value, String(value)]);
-  const screens = [[0, "Главный"], ...monitors.map((text, index) => [index + 1, `${index + 1}: ${text}`])];
-  const section = (name, ...fields) => el("section", {}, el("h2", { textContent: name }), el("div", { className: "fields" }, fields));
-
-  root.replaceChildren(
-    el("div", { className: "sheet" },
-      el("h1", { textContent: "Настройки" }),
-      page.error && problem(page.error.trim()),
-      section("Откат",
-        check("Держать откат наготове", "Последние минуты можно сохранить в любой момент.", now.replay.enabled, (on) => (now.replay.enabled = on)),
-        group("Длина, минут", room, length),
-        group("Короткий откат, секунд", small("У него своя клавиша. Целый откат после него тоже можно сохранить."),
-          buttons(seconds, now.replay.short_seconds, (value) => (now.replay.short_seconds = value)))),
-      section("Клавиши", el("div", { className: "side-by-side" },
-        hotkey("Сохранить откат", "save_replay"), hotkey("Сохранить короткий откат", "save_short"), hotkey("Начать и остановить запись", "record"))),
-      section("Куда сохранять",
-        group("Папка для откатов и записей", small("Внутри у каждой игры своя папка. Клипы из прежней папки остаются в ней."), el("div", { className: "pair" }, folder, pick)),
-        group("Тип файла", small("MP4 открывается везде. Оборванная запись уцелеет и в MP4, и в MKV."),
-          buttons([["mp4", "MP4"], ["mkv", "MKV"]], now.files.format, (value) => (now.files.format = value)))),
-      section("Видео",
-        group("Кадров в секунду", null, buttons(rates, now.video.fps, (value) => (now.video.fps = value))),
-        check("Записывать только окно игры", "Для игр, которые идут в окне. Игра на весь экран пишется как обычно.", now.video.game_window, (on) => (now.video.game_window = on)),
-        el("div", { className: "side-by-side" },
-          field("Монитор", null, list(screens, now.video.monitor, (value) => (now.video.monitor = value))),
-          field("Формат видео", "HEVC и AV1 при том же размере чётче, H.264 играет везде.", list([["", "Подобрать по видеокарте"], ...encoders], now.video.encoder, (value) => (now.video.encoder = value))))),
-      section("Звук",
-        check("Записывать микрофон", "Он идёт на отдельную дорожку, при отправке его можно убрать.", now.audio.microphone, (on) => (now.audio.microphone = on), "microphone"),
-        field("Программы для голосового чата", "По одной на строке. Их звук идёт на свою дорожку.", names(now.audio.voice, (list) => (now.audio.voice = list)), "voice"),
-        check("Сигнал о сохранении", "В запись он не попадает.", now.sounds.enabled, (on) => (now.sounds.enabled = on))),
-      section("Игры",
-        el("p", {}, square("game"), "Откат начинается с игры, у неё своя звуковая дорожка и своя папка. Игры на весь экран и игры из Steam, Epic Games и других магазинов отмечаются сами."),
-        programs(now.games, settings.games, !!page.error, changed)),
-      section("Windows",
-        check("Запускать вместе с Windows", "Программа появится у часов без окна.", autostart, (on) => (autostart = on)),
-        el("div", {}, fileButton()))),
-    bar);
-  if (page.error) for (const control of root.querySelectorAll("section :is(input, select, textarea, .choices button, .keys, .pair button)")) control.disabled = true;
-  return isChanged;
+  const { audio, files, replay, sounds, updates, video, window: opening } = now;
+  const [apps, hint] = programs(now, settings, !!page.error, changed);
+  const section = (name, ...rows) => el("section", {}, el("h2", { textContent: name }), rows);
+  const fields = [
+    section("Кто на какой дорожке",
+      el("p", { className: "lead", textContent: "Каждую программу слышно отдельно, поэтому в клипе её можно сделать тише или убрать. С игры начинается откат, и у неё своя папка." }),
+      apps,
+      row("Микрофон", "Всегда на своей дорожке.", either("Микрофон", audio.microphone, (on) => (audio.microphone = on), "Записывать", "Не записывать")),
+      hint),
+    section("Откат",
+      row("Сколько минут держать наготове", room, choice("Минут", minutes, replay.enabled ? replay.minutes : OFF, setMinutes)),
+      row("Короткий откат, секунд", "Целый откат после него тоже можно сохранить.",
+        choice("Секунд", plain([15, 30, 60, 90, 120]), replay.short_seconds, (value) => (replay.short_seconds = value))),
+      row("Сразу выбирать громкое место", "Клип откроется с куском, где в голосовом чате было громче всего.",
+        either("Сразу выбирать громкое место", opening.loud_place, (on) => (opening.loud_place = on)))),
+    section("Клавиши",
+      hotkey("Сохранить откат", "save_replay"), hotkey("Сохранить короткий откат", "save_short"), hotkey("Начать и остановить запись", "record")),
+    section("Видео и файлы",
+      row("Кадров в секунду", null, choice("Кадров в секунду", plain([30, 60, 120, 144]), video.fps, (value) => (video.fps = value))),
+      row("Что записывать, если игра в окне", null,
+        either("Что записывать, если игра в окне", video.game_window, (on) => (video.game_window = on), "Только окно игры", "Весь экран")),
+      row("Монитор", null, list("Монитор", screens, video.monitor, (value) => (video.monitor = value))),
+      row("Формат видео", "HEVC и AV1 при том же размере чётче, H.264 играет везде.",
+        list("Формат видео", [["", "Подобрать по видеокарте"], ...encoders], video.encoder, (value) => (video.encoder = value))),
+      row("Тип файла", "MP4 открывается везде. Оборванная запись уцелеет и в MP4, и в MKV.",
+        choice("Тип файла", [["mp4", "MP4"], ["mkv", "MKV"]], files.format, (value) => (files.format = value))),
+      row("Папка", folder, wide("Выбрать другую", pick))),
+    section("Программа",
+      row("Запускать вместе с Windows", null, either("Запускать вместе с Windows", autostart, (on) => (autostart = on))),
+      row("Звук, когда откат сохранён", "В запись он не попадает.", either("Звук, когда откат сохранён", sounds.enabled, (on) => (sounds.enabled = on))),
+      row("Проверять новые версии", "Раз в день окно спрашивает у GitHub. Ставится новая версия только по кнопке.",
+        either("Проверять новые версии", updates.check, (on) => (updates.check = on)))),
+  ];
+  // A file with a mistake is not written over.
+  if (page.error) for (const section of fields) for (const control of section.querySelectorAll("button, select")) control.disabled = true;
+  fields.at(-1).append(
+    row(`Версия ${page.version}`, null, wide("Проверить сейчас", (event) => look(event.currentTarget))),
+    row("Файл настроек", null, wide("Открыть", openFile)));
+  root.replaceChildren(...(page.error ? [problem(page.error.trim())] : []), ...fields, bar);
+  return leave;
 }
 
 /** What is wrong with the file, as its reader says it, and where to put it right. */
 function problem(error) {
   const [, line, text] = /^Строка (\d+): (.*)/s.exec(error) ?? [];
   return el("div", { className: "problem" },
-    el("p", { className: "name", textContent: `Настройки не читаются${line ? `: ошибка в строке ${line}` : ""}` }),
+    el("h2", { textContent: `Настройки не читаются${line ? `: ошибка в строке ${line}` : ""}` }),
     el("pre", { textContent: text ?? error }),
-    el("p", { textContent: "Исправь её в самом файле. Пока здесь показаны обычные значения, и сохранить их нельзя." }),
-    fileButton());
+    el("p", { className: "quiet", textContent: "Исправь её в самом файле. Пока здесь показаны обычные значения, и сохранить их нельзя." }),
+    el("button", { type: "button", textContent: "Открыть файл настроек", onclick: openFile }));
 }
 
-function fileButton() {
-  return el("button", { type: "button", textContent: "Открыть файл настроек", onclick: () => attempt(() => invoke("settings_file")) });
-}
+const openFile = () => attempt(() => invoke("settings_file"));

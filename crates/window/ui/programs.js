@@ -1,47 +1,90 @@
-// The programs that run now, to tick those that count as games.
+// Which sound track each program goes to. Saying that something is a game also gives it a folder
+// and lets replays begin with it.
 
 import { el, invoke } from "./common.js";
+
+const TRACKS = [["game", "Игра"], ["voice", "Голосовой чат"], ["other", "Остальное"]];
+
+/** Added to the place of what does not run, to have it come last. */
+const IDLE = 10;
 
 const same = (one, other) => one.toLowerCase() === other.toLowerCase();
 
 /**
- * The list. `games` are the rules from the settings, which it changes, and `saved` is how the file
- * has them. Programs that the rules name are in it even when they do not run.
+ * The rows and a word about them. `now` are the settings, which they change, and `saved` is how the
+ * file has them. Programs that the settings name have a row even when they do not run, but there are
+ * many voice chats that nobody here uses, so those rows wait behind a button.
  */
-export function programs(games, saved, disabled, changed) {
-  const list = el("ul", { className: "programs" });
+export function programs(now, saved, disabled, changed) {
+  const list = el("div", { className: "programs" });
   const words = el("p", { className: "hint", textContent: "Смотрю, что запущено" });
-  const root = el("div", { role: "group", "aria-label": "Что считать игрой" }, list, words);
   const rows = new Map();
+  let unfolded = false;
+  const more = el("button", { type: "button", className: "plain", onclick: showAll });
+  const rest = el("div", { className: "row", hidden: true }, more);
+  list.append(rest);
 
-  const rule = (rules, name, exe) => rules[name].find((other) => same(other, exe));
-  const counts = ({ exe, game }) => !rule(games, "exclude", exe) && (!!rule(games, "include", exe) || game);
+  const named = (names, exe) => names.find((other) => same(other, exe));
+  const without = (names, exe) => names.filter((other) => !same(other, exe));
+
+  /** As the recorder decides it: a game stays one even if it is named as a voice chat too. */
+  function track({ exe, game }, { games, audio } = now) {
+    if (!named(games.exclude, exe) && (named(games.include, exe) || game)) return "game";
+    return named(audio.voice, exe) ? "voice" : "other";
+  }
 
   function decide({ exe, game }, wanted) {
-    for (const name of ["include", "exclude"]) games[name] = games[name].filter((other) => !same(other, exe));
-    const name = wanted ? "include" : "exclude";
+    const { games, audio } = now;
+    games.include = without(games.include, exe);
+    games.exclude = without(games.exclude, exe);
+    audio.voice = without(audio.voice, exe);
+    if (wanted === "voice") {
+      const index = saved.audio.voice.findIndex((other) => same(other, exe));
+      // Back to its old place, or going there and back would look like a change.
+      audio.voice.splice(index < 0 ? audio.voice.length : index, 0, index < 0 ? exe : saved.audio.voice[index]);
+    }
+    const name = wanted === "game" ? "include" : "exclude";
     // What the recorder finds out by itself needs no rule, but one that the file has stays.
-    const before = rule(saved, name, exe);
-    if (before || wanted !== game) games[name] = [...games[name], before ?? exe].sort();
+    const before = named(saved.games[name], exe);
+    if (before || (wanted === "game") !== game) games[name] = [...games[name], before ?? exe].sort();
     changed();
   }
 
   function add(program) {
-    const row = {
-      box: el("input", { type: "checkbox", disabled }),
-      title: el("span", { className: "name" }),
-      hint: el("span", { className: "hint" }),
-    };
-    row.box.onchange = () => decide(row.program, row.box.checked);
-    row.item = el("li", {}, el("label", { className: "check" }, row.box, el("span", {}, row.title, row.hint)));
-    // Its place does not change with a click.
-    row.first = counts(program);
+    const row = { title: el("b"), hint: el("span", { className: "quiet" }) };
+    row.buttons = TRACKS.map(([value, text]) =>
+      el("button", { type: "button", textContent: text, disabled, onclick: () => { decide(row.program, value); press(row); } }));
+    row.choice = el("div", { className: "choice", role: "group" }, row.buttons);
+    row.item = el("div", { className: "row" }, el("div", { className: "what" }, row.title, " ", row.hint), row.choice);
+    // Its place does not change with a click. What does not run comes last.
+    row.rank = (program.gone ? IDLE : 0) + TRACKS.findIndex(([value]) => value === track(program));
     return row;
+  }
+
+  function press({ program, buttons }) {
+    const chosen = track(program);
+    TRACKS.forEach(([value], index) => (buttons[index].ariaPressed = String(value === chosen)));
+  }
+
+  const idle = () => [...rows.values()].filter(({ rank }) => rank >= IDLE);
+
+  function showAll() {
+    unfolded = true;
+    fold();
+    idle()[0]?.buttons[0].focus();
+  }
+
+  function fold() {
+    const hidden = unfolded ? [] : idle();
+    for (const { item } of hidden) item.hidden = true;
+    if (unfolded) for (const { item } of rows.values()) item.hidden = false;
+    rest.hidden = !hidden.length;
+    more.textContent = `Показать незапущенные, их ${hidden.length}`;
   }
 
   function draw(running) {
     const all = new Map(running.map((program) => [program.exe.toLowerCase(), program]));
-    for (const exe of [saved, games].flatMap((rules) => [...rules.include, ...rules.exclude])) {
+    for (const exe of [saved, now].flatMap(({ games, audio }) => [...games.include, ...games.exclude, ...audio.voice])) {
       if (!all.has(exe.toLowerCase())) all.set(exe.toLowerCase(), { exe, title: exe, game: false, gone: true });
     }
     for (const [id, row] of rows) {
@@ -54,19 +97,21 @@ export function programs(games, saved, disabled, changed) {
       if (!rows.has(id)) rows.set(id, add(program));
       const row = rows.get(id);
       row.program = program;
-      row.box.checked = counts(program);
-      row.title.textContent = program.title;
+      if (!program.gone && row.rank >= IDLE) {
+        row.rank -= IDLE;
+        row.item.hidden = false;
+      }
+      row.title.textContent = row.choice.ariaLabel = program.title;
       row.hint.textContent = program.gone ? "сейчас не запущена" : program.exe;
+      press(row);
     }
-    const order = [...rows.values()].sort((a, b) =>
-      b.first - a.first || a.program.title.localeCompare(b.program.title, "ru"));
+    const order = [...rows.values()].sort((a, b) => a.rank - b.rank || a.program.title.localeCompare(b.program.title, "ru"));
     // Moving an element takes the focus from it, so what is in place stays there.
     order.forEach(({ item }, index) => {
       if (list.children[index] !== item) list.insertBefore(item, list.children[index] ?? null);
     });
-    words.textContent = order.length
-      ? "Отметь свою игру. Если её нет в списке, запусти её, и она появится."
-      : "Сейчас ничего не запущено. Запусти игру, и она появится здесь.";
+    fold();
+    words.textContent = "Если программы нет в списке, запусти её, и она появится.";
   }
 
   async function load() {
@@ -75,8 +120,8 @@ export function programs(games, saved, disabled, changed) {
         words.textContent = `Не получается узнать, что запущено: ${error}`;
       });
     }
-    if (root.isConnected) setTimeout(load, 2000);
+    if (list.isConnected) setTimeout(load, 2000);
   }
   load();
-  return root;
+  return [list, words];
 }

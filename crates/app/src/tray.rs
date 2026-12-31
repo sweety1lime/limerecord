@@ -45,7 +45,7 @@ const FOLDER: usize = 4;
 const OPEN: usize = 5;
 const AUTOSTART: usize = 6;
 const QUIT: usize = 7;
-const SAVE_SHORT: usize = 8;
+const SAVE_SHORT: usize = Action::SaveShort as usize;
 
 /// Lets other threads tell the tray that there is something to pick up.
 #[derive(Clone, Copy)]
@@ -63,6 +63,8 @@ struct Tray {
     icon: HICON,
     look: Look,
     status: Status,
+    /// When the recording has begun.
+    recording: Option<Instant>,
     settings: Settings,
     /// The hotkeys registered now.
     hotkeys: Option<Hotkeys>,
@@ -116,6 +118,7 @@ pub fn create(paths: Paths, commands: Sender<Command>, events: Receiver<Event>) 
         icon: icon::create(look)?,
         look,
         status: Status::default(),
+        recording: None,
         settings: Settings::default(),
         hotkeys: None,
         paths,
@@ -179,6 +182,9 @@ impl Tray {
             match event {
                 Event::Status(status) => {
                     recorder::tell_game(self.window, status.game.as_deref());
+                    self.recording = status
+                        .recording
+                        .then(|| self.recording.unwrap_or_else(Instant::now));
                     self.status = status;
                     self.refresh();
                 }
@@ -434,12 +440,14 @@ unsafe extern "system" fn procedure(
         }
         WM_ACTION if Action::from_number(wparam.0).is_some() => choose(wparam.0),
         WM_STATE => {
-            let status = with(|tray| tray.status.clone()).unwrap_or_default();
+            let (status, begun) =
+                with(|tray| (tray.status.clone(), tray.recording)).unwrap_or_default();
             let state = State {
                 running: true,
                 wanted: status.wanted,
                 ready: status.ready,
                 recording: status.recording,
+                seconds: begun.map_or(0, |time| time.elapsed().as_secs() as u32),
             };
             return LRESULT(state.to_number() as isize);
         }

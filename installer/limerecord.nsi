@@ -178,6 +178,13 @@ Section
   ${AndIf} $WasRunning = 1
     Exec '"$INSTDIR\limerecord.exe"'
   ${EndIf}
+  ; The window asks for this when it renews the program and has been closed for that.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/WINDOW" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\limerecord-window.exe"'
+  ${EndIf}
 SectionEnd
 
 Function Start

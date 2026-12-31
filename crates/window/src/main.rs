@@ -6,9 +6,12 @@
 mod clips;
 mod export;
 mod ffmpeg;
+mod keep;
+mod net;
 mod preview;
 mod settings;
 mod shell;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -110,9 +113,11 @@ fn main() {
             clips::clip_info,
             clips::clip_picture,
             clips::clip_waves,
+            clips::clip_colours,
             clips::clip_delete,
             clips::clip_reveal,
             clips::clips_open,
+            keep::clip_keep,
             preview::preview_open,
             preview::preview_video,
             preview::preview_sound,
@@ -127,8 +132,13 @@ fn main() {
             settings::settings_folder,
             settings::settings_programs,
             settings::settings_file,
+            update::update_check,
+            update::update_run,
+            update::update_cancel,
+            update::update_page,
         ])
         .setup(|app| {
+            update::clean(&app.state::<App>());
             let previews = app.state::<App>().paths.previews.clone();
             async_runtime::spawn_blocking(move || {
                 // Trying out the hardware takes a second, better now than with the first clip.
@@ -139,10 +149,10 @@ fn main() {
                 .title("LimeRecord")
                 .inner_size(1180.0, 760.0)
                 .min_inner_size(720.0, 520.0)
-                // For the title bar alone: it goes with the black header under it.
+                // For the title bar, and for what the page leaves to Windows.
                 .theme(Some(tauri::Theme::Dark))
-                // --plastic of the page, or the window would flash before it has loaded.
-                .background_color(tauri::window::Color(227, 230, 233, 255))
+                // As black as the page, or the window would flash before it has loaded.
+                .background_color(tauri::window::Color(0, 0, 0, 255))
                 .visible(!is_hidden())
                 .focused(!is_hidden())
                 .skip_taskbar(is_hidden())

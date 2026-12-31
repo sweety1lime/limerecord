@@ -30,6 +30,8 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
     pub games: Games,
     pub sounds: Sounds,
+    pub window: Window,
+    pub updates: Updates,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +99,20 @@ pub struct Sounds {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Window {
+    /// Whether a clip opens with the piece chosen where people were loudest.
+    pub loud_place: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Whether the window asks GitHub once a day for a new version.
+    pub check: bool,
+}
+
 impl Default for Replay {
     fn default() -> Self {
         Self {
@@ -161,6 +177,18 @@ impl Default for Hotkeys {
 impl Default for Sounds {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { loud_place: true }
+    }
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self { check: true }
     }
 }
 

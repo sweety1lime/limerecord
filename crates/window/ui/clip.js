@@ -1,449 +1,626 @@
-// One clip: watching it, choosing a part, setting the volumes, sending it.
+// One clip: watching it, choosing a piece on its tape, setting the volumes, sending it. All that
+// has to be said or asked about the clip stands on the white plate under the chosen piece.
 
-import { $, ask, attempt, Channel, clock, el, facts, info, invoke, names, note, percent, picture, size } from "./common.js";
+import { $, attempt, Channel, clock, colours, el, facts, info, invoke, key, note, percent, picture, size, stripes, title } from "./common.js";
+import { loudPlaces, piece } from "./loud.js";
 import { Player } from "./player.js";
+import { readSettings } from "./recorder.js";
 
 const COLUMNS = 4000;
-/** Height of a lane and the gap under it, in pixels. style.css has the same for the volumes. */
-const LANE = 46;
-const GAP = 2;
-/** The wave is made of bars: how far apart they are and how wide, in pixels. */
+/** The tape: colours above, one wave under them, and the frame round the piece, in pixels. */
+const TAPE = 72;
+const WAVE = 40;
+const EDGE = 12;
+const LINE = 4;
+/** The wave is made of bars: how far apart they are and how wide. */
 const PITCH = 4;
 const BAR = 2;
-/** The shortest part that can be chosen, in seconds. */
+/** How far the plate stays from the right end of the window, unless the piece is closer to it. */
+const MARGIN = 120;
+/** The shortest piece that can be chosen, in seconds. */
 const SHORTEST = 0.5;
-/** Seconds between the marks of the ruler, and the least room for one, in pixels. */
-const STEPS = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
-const ROOM = 120;
+/** Leaving out less than this share of a clip is not worth offering. */
+const WORTH = 0.05;
+/** How long the choice of a piece waits for the sound to be read, in milliseconds. */
+const PATIENCE = 1500;
 
-/** Which colour a lane has. Others are white, like the mix. */
-const TRACKS = { "Игра": "game", "Голосовой чат": "voice", "Микрофон": "microphone", "Остальное": "other" };
+/** Where people shout, the best source first. */
+const VOICES = ["Голосовой чат", "Микрофон", "Игра"];
 
 const TARGETS = [
-  ["discord", "Discord", "до 20 МБ", "Предел без подписки"],
-  ["telegram", "Telegram", "до 2 ГБ", "Играет на любом телефоне"],
-  ["full", "YouTube, TikTok", "без пересжатия", "Видео остаётся как в записи"],
+  ["discord", "Discord", "Файл до 20 МБ, предел без подписки. Клавиша 1"],
+  ["telegram", "Telegram", "Играет на любом телефоне. Клавиша 2"],
+  ["full", "YouTube, TikTok", "Видео остаётся как в записи и может начаться до 2 секунд раньше. Клавиша 3"],
 ];
 
-export function open(place, clip, back) {
+/** What was chosen in the clips looked at since the window has opened. */
+const remembered = new Map();
+
+/**
+ * Shows a clip in `stage`. `whole` chooses all of it. `removed` is told when the file has gone, and
+ * `reopen` when it has to be shown anew.
+ */
+export function openClip(stage, clip, { whole, removed, reopen }) {
+  let touched = false;
   let closed = false;
-  let leave = () => {};
-  const root = el("div", { className: "clip" });
+  let playing = null;
+  let close = () => {};
+
+  const name = title(clip);
   const words = el("p", { textContent: "Открываю клип" });
   const screen = el("div", { className: "screen" }, words);
-  const side = el("aside", { className: "side" }, heading(clip));
-  const watching = el("div", { className: "watch" }, screen, side);
-  root.append(watching);
-  place.append(root);
-  info(clip).then(
-    (details) => {
-      if (!closed) leave = build({ root, screen, side, words }, clip, details, back);
-    },
-    (error) => {
-      words.textContent = `Клип не открывается. ${error}`;
-      side.append(files(clip, back));
-    },
-  );
-  return () => {
-    closed = true;
-    return leave();
-  };
-}
-
-const heading = (clip) =>
-  el("div", {}, el("h1", { textContent: names(clip)[0], title: names(clip)[0] }), el("p", { className: "facts", textContent: facts(clip) }));
-
-/** What can be done with the file itself. `release` lets go of it: it cannot be deleted while it is being read. */
-function files(clip, back, release = () => {}) {
-  const remove = async () => {
-    if (!(await ask(`Убрать «${clip.name}» в корзину?`, "Убрать в корзину"))) return;
-    await attempt(async () => {
-      await release();
-      await invoke("clip_delete", { path: clip.path });
-      note("Клип в корзине.");
-    });
-    back();
-  };
-  return el("div", { className: "files" },
+  const volumes = el("div", { className: "volumes", role: "group", "aria-label": "Звук клипа" });
+  const side = el("aside", {},
+    el("h1", { textContent: name, title: name }), el("p", { className: "quiet", textContent: facts(clip) }),
     el("button", { className: "plain", textContent: "Показать в папке", onclick: () => attempt(() => invoke("clip_reveal", { path: clip.path })) }),
-    el("button", { className: "plain", textContent: "Удалить", onclick: remove }));
-}
+    el("button", { className: "plain", textContent: "Удалить", onclick: remove }),
+    volumes);
+  const watching = el("div", { className: "watching" });
+  const plate = el("div", { className: "plate", "aria-live": "polite", hidden: true });
+  const bridge = el("div", { className: "bridge", hidden: true });
+  const under = el("div", { className: "under" }, watching, bridge, plate);
+  const tape = el("section", { className: "cutting", "aria-label": "Клип" }, under);
+  stage.append(el("div", { className: "watch" }, screen, side), tape);
 
-function build({ root, screen, side, words }, clip, details, back) {
-  const length = details.length;
-  const part = { from: 0, to: length };
-  const view = { from: 0, to: length };
-  const volumes = details.lanes.map(() => 1);
-  let waves = null;
+  // The plate
+  /** Puts the plate where it belongs. */
+  let place = () => {};
+  /** Set while the plate asks something: what to do with the answer. */
+  let answer = null;
+  /** What the question covers. */
+  let behind = [];
   let exporting = false;
 
-  // The still picture stays until the stream has something to show.
-  const still = el("img", { alt: "" });
-  picture(clip).then((source) => (still.src = source), () => {});
-  const video = el("video", { disablePictureInPicture: true });
-  const last = el("canvas", { hidden: true });
-  words.remove();
-  screen.append(video, last, still);
-  // A far jump begins a new stream, and the last picture stays until that has one.
-  video.addEventListener("emptied", () => (last.hidden = !last.width));
-  video.addEventListener("loadeddata", () => {
-    still.remove();
-    last.hidden = true;
-  });
-  const keep = () => {
-    if (video.readyState < 2) return;
-    [last.width, last.height] = [video.videoWidth, video.videoHeight];
-    last.getContext("2d").drawImage(video, 0, 0);
+  const text = (large, small) =>
+    el("span", { className: "words" }, el("b", { textContent: large }), small && el("span", {}, small));
+  const button = (large, small, onclick, properties = {}) =>
+    el("button", { onclick, ...properties }, el("b", { textContent: large }), small != null && el("span", { textContent: small }));
+
+  function show(...parts) {
+    const content = parts.filter(Boolean);
+    if (answer) return void (behind = content);
+    const focused = plate.contains(document.activeElement);
+    plate.replaceChildren(...content);
+    plate.hidden = false;
+    // A key pressed once too often must not throw away most of the clip.
+    if (focused) ($(".harmless", plate) ?? $("button:enabled", plate))?.focus();
+    place();
+  }
+
+  function ask(question, hint, yes, no) {
+    answer?.(false);
+    behind = [...plate.childNodes];
+    const before = document.activeElement;
+    return new Promise((resolve) => {
+      const buttons = [button(yes, null, () => answer(true)), button(no, null, () => answer(false))];
+      show(text(question, hint), ...buttons);
+      answer = (is) => {
+        answer = null;
+        if (behind.length) show(...behind);
+        else plate.hidden = true;
+        if (!is) before?.focus();
+        resolve(is);
+      };
+      buttons[0].focus();
+    });
+  }
+
+  /** Whether nothing is being made any more. */
+  async function settle() {
+    if (!exporting) return true;
+    if (!(await ask("Клип ещё готовится", "Бросить его?", "Бросить", "Продолжить"))) return false;
+    await invoke("export_cancel");
+    return true;
+  }
+
+  async function remove() {
+    if (!(await settle()) || !(await ask("Удалить клип?", "Он попадёт в корзину", "Удалить", "Отмена"))) return;
+    // It cannot be deleted while it is being read.
+    await dispose();
+    try {
+      await invoke("clip_delete", { path: clip.path });
+    } catch (error) {
+      note(String(error));
+      return reopen(clip);
+    }
+    note("Клип в корзине.");
+    removed(clip);
+  }
+
+  async function dispose() {
+    closed = true;
+    await close();
+  }
+
+  const touch = () => (touched = true);
+  for (const kind of ["pointerdown", "keydown", "wheel"]) stage.addEventListener(kind, touch, { capture: true, passive: true });
+
+  info(clip).then(
+    (details) => {
+      if (!closed) close = build(details);
+    },
+    (error) => (words.textContent = `Клип не открывается. ${error}`),
+  );
+
+  return {
+    touched: () => touched,
+    async leave() {
+      answer?.(false);
+      if (!(await settle())) return false;
+      for (const kind of ["pointerdown", "keydown", "wheel"]) stage.removeEventListener(kind, touch, { capture: true });
+      if (!closed) await dispose();
+    },
+    /** Takes back what the plate says. `false` if there is nothing to take back. */
+    escape() {
+      if (answer) answer(false);
+      else if (playing?.isDone()) playing.choose();
+      else return false;
+      return true;
+    },
   };
-  const player = new Player(video, clip.path, details, keep, (error) => {
-    words.textContent = error;
-    screen.append(words);
-  });
 
-  const play = el("button", { className: "play", textContent: "Смотреть", title: "Пробел. Стрелки влево и вправо переносят на 5 секунд", onclick: toggle });
-  const reached = el("b");
-  const now = el("output", { className: "big", "aria-label": "Место в клипе" }, reached, el("span", { textContent: ` из ${clock(length)}` }));
-  const chosen = el("b");
-  const controls = el("div", { className: "controls" },
-    play, now,
-    el("button", { textContent: "Начать отсюда", title: "Клавиша I", onclick: () => cut("from", player.time) }),
-    el("button", { textContent: "Закончить здесь", title: "Клавиша O", onclick: () => cut("to", player.time) }),
-    el("button", { className: "plain", textContent: "Взять целиком", onclick: () => { Object.assign(part, { from: 0, to: length }); changed(); } }),
-    el("span", { className: "chosen" }, "Выбрано ", chosen));
+  function build(details) {
+    const { length, lanes } = details;
+    const view = { from: 0, to: length };
+    const before = remembered.get(key(clip));
+    const part = before?.part ?? (whole ? { from: 0, to: length } : piece(length, length));
+    const loudness = before?.loudness ?? lanes.map(() => 1);
+    let lane = before?.lane ?? Math.max(0, lanes.findIndex((lane) => lane.name === VOICES[0]));
+    let decided = false;
+    let waves = null;
+    let palette = null;
+    let places = [];
+    /** Whether the plate offers the places to send to. */
+    let choosing = true;
 
-  const plates = el("div", { className: "volumes" }, details.lanes.map(volume));
-  if (!details.lanes.length) plates.append(el("p", { textContent: "В клипе нет звука" }));
-  const ruler = el("div", { className: "ruler", title: "Колесо мыши приближает и отдаляет, с Shift двигает" });
-  const canvas = el("canvas");
-  const edges = { from: edge("from", "Начало"), to: edge("to", "Конец") };
-  let marks = [];
-  const moment = el("span");
-  const needle = el("div", { className: "needle" }, moment);
-  const time = el("div", { className: "time" }, ruler, canvas, edges.from, edges.to, needle);
-  const lanes = Math.max(1, details.lanes.length);
-  canvas.style.height = `${lanes * (LANE + GAP) - GAP}px`;
-
-  // Sending
-  const targets = el("fieldset", { className: "targets" }, el("legend", { textContent: "Куда отправить" }),
-    TARGETS.map(([value, name, hint, title], index) =>
-      el("label", { title }, el("input", { type: "radio", name: "target", value, checked: index === 0, onchange: changed }), el("b", { textContent: name }), el("span", { textContent: hint }))));
-  const plan = el("p");
-  const send = el("button", { className: "main", textContent: "Сделать клип", onclick: make });
-  const sending = el("div", { className: "send" }, plan, send);
-  // Choosing, the work and what came of it take turns in one place.
-  const outcome = el("div", { className: "outcome", "aria-live": "polite", hidden: true });
-  side.append(targets, sending, outcome, files(clip, back, () => player.close()));
-  root.append(controls, el("div", { className: "tracks" }, plates, time));
-
-  const order = () => ({ path: clip.path, from: part.from, to: part.to, volumes, target: $("input[name=target]:checked", targets).value });
-
-  let planned = 0;
-  async function replan() {
-    if (exporting) return;
-    const mine = ++planned;
-    try {
-      const { height, fps, video: bits, sound } = await invoke("export_plan", { order: order() });
-      if (mine !== planned || exporting) return;
-      plan.className = "";
-      plan.textContent = bits
-        ? `Получится ${height}p, ${Math.round(fps)} кадров в секунду, примерно ${size(((bits + sound) * (part.to - part.from)) / 8)}.`
-        : "Качество останется как в записи. Начало может сдвинуться до 2 секунд раньше: видео режется только по ключевым кадрам.";
-      send.disabled = false;
-    } catch (error) {
-      if (mine !== planned || exporting) return;
-      plan.className = "problem";
-      plan.textContent = String(error);
-      send.disabled = true;
-    }
-  }
-
-  function turn(...content) {
-    targets.hidden = sending.hidden = true;
-    outcome.hidden = false;
-    // Every percent read aloud would be too much, the result is worth it.
-    outcome.ariaBusy = exporting;
-    outcome.replaceChildren(...content);
-    $("button", outcome).focus();
-  }
-
-  function restore() {
-    outcome.hidden = true;
-    targets.hidden = sending.hidden = false;
-    replan();
-    send.focus();
-  }
-
-  async function make() {
-    exporting = true;
-    player.stop();
-    let cancelled = false;
-    const large = (text) => el("p", { className: "big", textContent: text });
-    const doing = large("Делаю клип");
-    const stripes = el("div", {}, [1, 2, 3, 4].map(() => el("span")));
-    const bar = el("div", { className: "progress", role: "progressbar", "aria-label": "Готовность клипа", "aria-valuenow": 0 }, stripes);
-    const cancel = el("button", { textContent: "Отменить", onclick: () => { cancelled = true; invoke("export_cancel"); } });
-    turn(doing, bar, cancel);
-    const progress = new Channel();
-    progress.onmessage = (done) => {
-      doing.textContent = `Делаю клип: ${percent(done)}`;
-      stripes.style.width = `${done * 100}%`;
-      bar.setAttribute("aria-valuenow", Math.round(done * 100));
+    // Watching
+    screen.style.aspectRatio = `${details.width} / ${details.height}`;
+    // The still picture stays until the stream has something to show.
+    const still = el("img", { alt: "" });
+    picture(clip).then((source) => (still.src = source), () => {});
+    const video = el("video", { disablePictureInPicture: true });
+    const last = el("canvas", { hidden: true });
+    const cover = el("button", { "aria-label": "Смотреть", title: "Пробел", onclick: toggle });
+    words.remove();
+    screen.append(video, last, still, cover);
+    // A far jump begins a new stream, and the last picture stays until that has one.
+    video.addEventListener("emptied", () => (last.hidden = !last.width));
+    video.addEventListener("loadeddata", () => {
+      still.remove();
+      last.hidden = true;
+    });
+    const keep = () => {
+      if (video.readyState < 2) return;
+      [last.width, last.height] = [video.videoWidth, video.videoHeight];
+      last.getContext("2d").drawImage(video, 0, 0);
     };
-    const again = (text) => el("button", { textContent: text, onclick: restore });
-    try {
-      const made = await invoke("export_run", { order: order(), progress });
-      exporting = false;
-      const copy = () => attempt(async () => {
-        await invoke("export_copy", { path: made.path });
-        note("Скопировано. Вставь клип в чат через Ctrl+V.");
-      });
-      turn(
-        large(`Готово, ${size(made.size)}`),
-        el("p", { textContent: made.copied ? "Клип уже скопирован. Вставь его в чат через Ctrl+V." : "Скопируй клип и вставь его в чат через Ctrl+V." }),
-        // Red asks to do something, and what has been copied already asks for nothing.
-        el("button", { className: made.copied ? "" : "main", textContent: made.copied ? "Скопировать ещё раз" : "Скопировать", onclick: copy }),
-        el("button", { textContent: "Показать готовый файл", onclick: () => attempt(() => invoke("export_reveal", { path: made.path })) }),
-        again("Сделать ещё один"));
-    } catch (error) {
-      exporting = false;
-      if (cancelled) restore();
-      else turn(large("Клип не получился"), el("p", { textContent: String(error) }), again("Выбрать заново"));
+    const player = new Player(video, clip.path, details, keep, (error) => {
+      words.textContent = error;
+      screen.append(words);
+    });
+    loudness.forEach((loud, index) => player.setVolume(index, loud));
+
+    const play = el("button", { className: "play", textContent: "Смотреть", title: "Пробел. Стрелки влево и вправо переносят на 5 секунд", onclick: toggle });
+    const reached = el("span");
+    watching.append(play, el("output", { "aria-label": "Место в клипе" }, reached, el("span", { className: "quiet", textContent: ` из ${clock(length)}` })));
+
+    /** Playing from within the piece ends with it, from anywhere else it goes on. */
+    let ends = false;
+    function toggle() {
+      if (player.playing) {
+        player.stop();
+      } else {
+        if (Math.abs(player.time - part.to) < 0.3 || player.time >= length - 0.3) player.seek(part.from);
+        ends = player.time >= part.from - 0.05 && player.time < part.to;
+        player.play();
+      }
+      tick();
     }
-  }
 
-  // Watching
-  function toggle() {
-    if (player.playing) {
-      player.stop();
-    } else {
-      if (player.time < part.from - 0.05 || player.time >= part.to - 0.05) player.seek(part.from);
-      player.play();
+    function jump(second) {
+      ends &&= second >= part.from - 0.05 && second < part.to;
+      player.seek(second);
     }
-    tick();
-  }
 
-  function tick() {
-    // Playing ends with the chosen part.
-    if (player.playing && player.time >= part.to) player.stop();
-    const [words, place] = [player.playing ? "Пауза" : "Смотреть", clock(player.time, true)];
-    if (play.textContent !== words) play.textContent = words;
-    if (reached.textContent !== place) reached.textContent = moment.textContent = place;
-    put(needle, player.time);
-    // Its time is centred, unless that would stick out of the window.
-    const middle = share(player.time) * time.clientWidth;
-    const late = time.clientWidth - middle < 12;
-    needle.classList.toggle("late", late);
-    // A time of the ruler that it covers in part would read as another time.
-    const wide = moment.offsetWidth;
-    const start = middle - (late ? wide : wide / 2);
-    for (const { mark, left, right } of marks) mark.classList.toggle("covered", !needle.hidden && left < start + wide && right > start);
-  }
+    // The volumes
+    const names = lanes.map(({ name }, index) => el("button", { textContent: name, title: "Показать на ленте громкость этой дорожки", onclick: () => watchLane(index) }));
+    volumes.append(...lanes.map(({ name }, index) => {
+      const value = el("output");
+      const slider = el("input", { type: "range", min: 0, max: 200, step: 5, value: loudness[index] * 100, title: "Двойной щелчок возвращает 100\u00a0%", "aria-label": `${name}, громкость` });
+      const tell = () => {
+        value.textContent = percent(loudness[index]);
+        slider.setAttribute("aria-valuetext", value.textContent);
+      };
+      tell();
+      slider.oninput = () => {
+        loudness[index] = slider.value / 100;
+        tell();
+        player.setVolume(index, loudness[index]);
+        watchLane(index);
+      };
+      slider.ondblclick = () => {
+        slider.value = 100;
+        slider.oninput();
+      };
+      return el("div", {}, el("div", {}, names[index], value), slider);
+    }));
+    if (!lanes.length) volumes.append(el("p", { className: "quiet", textContent: "В клипе нет звука" }));
 
-  /** The volume of a lane: a plate that is filled as far as the lane is loud. */
-  function volume(lane, index) {
-    const value = el("output");
-    const fill = el("span", { className: "fill" });
-    const slider = el("input", { type: "range", min: 0, max: 200, step: 5, value: 100, "aria-label": `${lane.name}, громкость` });
-    const set = () => {
-      volumes[index] = slider.value / 100;
-      value.textContent = percent(volumes[index]);
-      slider.setAttribute("aria-valuetext", value.textContent);
-      fill.style.width = `${slider.value / 2}%`;
-    };
-    set();
-    slider.oninput = () => {
-      set();
-      player.setVolume(index, volumes[index]);
+    function watchLane(index) {
+      lane = index;
+      names.forEach((name, other) => (name.ariaPressed = String(other === index)));
       draw();
+    }
+
+    // The tape
+    const labels = el("div", { className: "places" });
+    const canvas = el("canvas");
+    const edges = { from: edge("from", "Начало"), to: edge("to", "Конец") };
+    const needle = el("div", { className: "needle" });
+    const time = el("div", { className: "time", title: "Колесо мыши приближает и отдаляет, с Shift двигает" }, canvas, edges.from, edges.to, needle);
+    canvas.style.height = `${TAPE + WAVE}px`;
+    tape.prepend(labels, time);
+
+    const share = (second) => (second - view.from) / (view.to - view.from);
+    /** The second under the pointer, also outside of the clip. */
+    const at = (event) => {
+      const box = time.getBoundingClientRect();
+      return view.from + ((event.clientX - box.left) / box.width) * (view.to - view.from);
     };
-    slider.ondblclick = () => { slider.value = 100; slider.oninput(); };
-    return el("label", { className: `volume ${TRACKS[lane.name] ?? "mix"}`, title: `${lane.name}: двойной щелчок возвращает 100\u00a0%` },
-      fill, el("b", { textContent: lane.name }), value, slider);
-  }
+    const within = (second) => Math.min(view.to, Math.max(view.from, second));
 
-  // The timeline
-  const share = (at) => (at - view.from) / (view.to - view.from);
-  /** The second under the pointer, also outside of the clip. */
-  const at = (event) => {
-    const box = time.getBoundingClientRect();
-    return view.from + ((event.clientX - box.left) / box.width) * (view.to - view.from);
-  };
-  const within = (second) => Math.min(view.to, Math.max(view.from, second));
+    function cut(side, second) {
+      const shortest = Math.min(SHORTEST, length);
+      const { from, to } = part;
+      part[side] = side === "from"
+        ? Math.min(Math.max(0, second), to - shortest)
+        : Math.max(Math.min(length, second), from + shortest);
+      changed();
+    }
 
-  /** Puts something at its second, or away if that is not in sight. */
-  function put(element, second) {
-    const place = share(second);
-    element.hidden = place < -0.0001 || place > 1.0001;
-    element.style.left = `${place * 100}%`;
-  }
+    /** Beginning or ending the piece at the needle. Beyond its other end that means a new piece. */
+    function mark(side) {
+      const second = player.time;
+      const long = part.to - part.from;
+      if (side === "from" && second >= part.to) part.to = Math.min(length, second + long);
+      if (side === "to" && second <= part.from) part.from = Math.max(0, second - long);
+      cut(side, second);
+    }
 
-  function cut(side, value) {
-    const shortest = Math.min(SHORTEST, length);
-    part[side] = side === "from"
-      ? Math.min(Math.max(0, value), part.to - shortest)
-      : Math.max(Math.min(length, value), part.from + shortest);
-    changed();
-  }
+    function edge(side, name) {
+      const handle = el("div", { className: "edge", tabIndex: 0, role: "slider", title: `${name}. Стрелки двигают на 0,1 секунды, с Shift на секунду. Клавиша ${side === "from" ? "I" : "O"} ставит край на иглу`, "aria-label": name, "aria-valuemin": 0, "aria-valuemax": length });
+      handle.onpointerdown = (event) => {
+        event.stopPropagation();
+        handle.setPointerCapture(event.pointerId);
+        // It stays under the pointer where it was taken.
+        const held = at(event) - part[side];
+        handle.onpointermove = (event) => cut(side, within(at(event) - held));
+      };
+      handle.onpointerup = handle.onpointercancel = () => {
+        if (handle.onpointermove) player.seek(side === "from" ? part.from : Math.max(part.from, part.to - 2));
+        handle.onpointermove = null;
+      };
+      handle.onkeydown = (event) => {
+        const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cut(side, part[side] + step * (event.shiftKey ? 1 : 0.1));
+      };
+      return handle;
+    }
 
-  function edge(side, name) {
-    const handle = el("div", { className: `edge ${side}`, tabIndex: 0, role: "slider", title: `${name}. Стрелки двигают на 0,1 секунды, с Shift на секунду`, "aria-label": name, "aria-valuemin": 0, "aria-valuemax": length });
-    handle.onpointerdown = (event) => {
-      event.stopPropagation();
-      handle.setPointerCapture(event.pointerId);
-      // It stays under the pointer where it was taken.
-      const held = at(event) - part[side];
-      handle.onpointermove = (event) => cut(side, within(at(event) - held));
+    time.onpointerdown = (event) => {
+      time.setPointerCapture(event.pointerId);
+      jump(within(at(event)));
+      time.onpointermove = (event) => jump(within(at(event)));
     };
-    handle.onpointerup = handle.onpointercancel = () => {
-      if (handle.onpointermove) player.seek(side === "from" ? part.from : Math.max(part.from, part.to - 2));
-      handle.onpointermove = null;
-    };
-    handle.onkeydown = (event) => {
-      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-      if (!step) return;
+    time.onpointerup = time.onpointercancel = () => (time.onpointermove = null);
+    time.addEventListener("wheel", (event) => {
       event.preventDefault();
-      event.stopPropagation();
-      cut(side, part[side] + step * (event.shiftKey ? 1 : 0.1));
-    };
-    return handle;
-  }
+      const span = view.to - view.from;
+      const wide = Math.min(length, Math.max(Math.min(4, length), span * (event.deltaY > 0 ? 1.25 : 0.8)));
+      const center = within(at(event));
+      const from = event.shiftKey
+        ? view.from + Math.sign(event.deltaY || event.deltaX) * span * 0.15
+        : center - ((center - view.from) / span) * wide;
+      const width = event.shiftKey ? span : wide;
+      view.from = Math.min(Math.max(0, from), length - width);
+      view.to = view.from + width;
+      draw();
+    }, { passive: false });
 
-  time.onpointerdown = (event) => {
-    time.setPointerCapture(event.pointerId);
-    player.seek(within(at(event)));
-    time.onpointermove = (event) => player.seek(within(at(event)));
-  };
-  time.onpointerup = time.onpointercancel = () => (time.onpointermove = null);
-  time.addEventListener("wheel", (event) => {
-    event.preventDefault();
-    const span = view.to - view.from;
-    const wide = Math.min(length, Math.max(Math.min(4, length), span * (event.deltaY > 0 ? 1.25 : 0.8)));
-    const center = within(at(event));
-    const from = event.shiftKey
-      ? view.from + Math.sign(event.deltaY || event.deltaX) * span * 0.15
-      : center - ((center - view.from) / span) * wide;
-    const width = event.shiftKey ? span : wide;
-    view.from = Math.min(Math.max(0, from), length - width);
-    view.to = view.from + width;
-    look();
-  }, { passive: false });
-
-  function changed() {
-    draw();
-    clearTimeout(changed.timer);
-    changed.timer = setTimeout(replan, 150);
-  }
-
-  /** What a new view or a new width changes: the ruler and all that stands on it. */
-  function look() {
-    const wide = time.clientWidth;
-    const span = view.to - view.from;
-    const step = STEPS.find((step) => (step / span) * wide >= ROOM) ?? STEPS.at(-1);
-    marks = [];
-    for (let number = Math.ceil(view.from / step - 1e-6); number * step <= view.to; number++) {
-      const left = share(number * step) * wide;
-      // A time that would stick out of the window is left out.
-      if (wide - left < 24) break;
-      const mark = el("span", { textContent: clock(number * step, step < 1) });
-      mark.style.left = `${left}px`;
-      marks.push({ mark, left });
+    /** The piece has moved. What came of the one before is over. */
+    function changed() {
+      if (!choosing && !exporting) choose();
+      draw();
+      clearTimeout(changed.timer);
+      changed.timer = setTimeout(plan, 200);
     }
-    ruler.replaceChildren(...marks.map(({ mark }) => mark));
-    for (const each of marks) each.right = each.left + each.mark.offsetWidth;
-    draw();
-  }
 
-  const colours = getComputedStyle(document.documentElement);
-  const colour = (name) => colours.getPropertyValue(`--${name}`);
+    const styles = getComputedStyle(document.documentElement);
+    const style = (name) => styles.getPropertyValue(`--${name}`);
 
-  function draw() {
-    chosen.textContent = clock(part.to - part.from, true);
-    for (const side of ["from", "to"]) {
-      put(edges[side], part[side]);
-      edges[side].setAttribute("aria-valuenow", part[side].toFixed(1));
-      edges[side].setAttribute("aria-valuetext", clock(part[side], true));
+    function draw() {
+      if (closed) return;
+      const wide = time.clientWidth;
+      if (!wide) return;
+      const [from, to] = [share(part.from) * wide, share(part.to) * wide];
+      for (const [side, x] of [["from", from], ["to", to]]) {
+        const handle = edges[side];
+        handle.hidden = !decided || x < -0.5 || x > wide + 0.5;
+        // Outside of the piece, unless that would be outside of the window.
+        handle.style.left = `${side === "from" ? Math.max(0, x - EDGE) : Math.min(wide - EDGE, x)}px`;
+        handle.setAttribute("aria-valuenow", part[side].toFixed(1));
+        handle.setAttribute("aria-valuetext", clock(part[side], true));
+      }
+      long.textContent = clock(part.to - part.from);
+      const scale = devicePixelRatio;
+      canvas.width = Math.round(wide * scale);
+      canvas.height = Math.round((TAPE + WAVE) * scale);
+      const paint = canvas.getContext("2d");
+      if (palette) {
+        stripes(paint, palette, length, view.from, view.to, canvas.width, Math.round(TAPE * scale));
+      } else {
+        paint.fillStyle = style("raised");
+        paint.fillRect(0, 0, canvas.width, Math.round(TAPE * scale));
+      }
+      paint.scale(scale, scale);
+      if (waves?.length) wave(paint, wide);
+      if (decided) {
+        paint.fillStyle = `rgb(0 0 0 / ${style("shade")})`;
+        paint.fillRect(0, 0, from, TAPE + WAVE);
+        paint.fillRect(to, 0, wide - to, TAPE + WAVE);
+        paint.fillStyle = style("chosen");
+        paint.fillRect(from, 0, to - from, LINE);
+      }
+      drawPlaces(wide);
+      place();
+      tick();
     }
-    tick();
-    const scale = devicePixelRatio;
-    const wide = time.clientWidth;
-    if (!wide) return;
-    canvas.width = Math.round(wide * scale);
-    canvas.height = Math.round(canvas.clientHeight * scale);
-    const paint = canvas.getContext("2d");
-    paint.scale(scale, scale);
-    // Bars belong to moments of the clip, so that they do not flicker when the view moves.
-    const pitch = (PITCH / wide) * (view.to - view.from);
-    const [first, last] = [Math.floor(view.from / pitch), Math.ceil(view.to / pitch)];
-    const [from, to] = [share(part.from) * wide, share(part.to) * wide];
-    for (let lane = 0; lane < lanes; lane++) {
-      const top = lane * (LANE + GAP);
-      paint.fillStyle = colour("strip");
-      paint.fillRect(0, top, wide, LANE);
-      paint.fillStyle = colour(`track-${TRACKS[details.lanes[lane]?.name] ?? "mix"}`);
-      paint.fillRect(from, top, to - from, LANE);
-      if (!waves || !details.lanes.length) continue;
-      const loud = Math.sqrt(volumes[lane]) * (LANE - 8);
-      for (const [name, start, end] of [["wave-dim", 0, from], ["ink", from, to], ["wave-dim", to, wide]]) {
-        paint.fillStyle = colour(name);
-        for (let bar = first; bar <= last; bar++) {
-          const left = share(bar * pitch) * wide;
-          const [begin, stop] = [Math.max(left, start), Math.min(left + BAR, end)];
-          if (stop <= begin) continue;
-          const tall = Math.max(BAR, Math.min(LANE - 8, peak(lane, bar * pitch, (bar + 1) * pitch) * loud));
-          paint.fillRect(begin, top + (LANE - tall) / 2, stop - begin, tall);
-        }
+
+    function wave(paint, wide) {
+      paint.fillStyle = style("chosen");
+      // Bars belong to moments of the clip, so that they do not flicker when the view moves.
+      const pitch = (PITCH / wide) * (view.to - view.from);
+      const loud = Math.sqrt(loudness[lane]) * (WAVE - LINE);
+      for (let bar = Math.floor(view.from / pitch); bar * pitch <= view.to; bar++) {
+        const tall = Math.max(BAR, Math.min(WAVE - LINE, peak(bar * pitch, (bar + 1) * pitch) * loud));
+        paint.fillRect(share(bar * pitch) * wide, TAPE + (WAVE - tall) / 2, BAR, tall);
       }
     }
-  }
 
-  /** The loudest place of a lane between two seconds, from 0 to 1. */
-  function peak(lane, from, to) {
-    const column = (second) => Math.min(COLUMNS - 1, Math.max(0, Math.floor((second / length) * COLUMNS)));
-    let loudest = 0;
-    for (let i = column(from); i <= column(to); i++) loudest = Math.max(loudest, waves[lane * COLUMNS + i]);
-    return loudest / 255;
-  }
-
-  const keys = (event) => {
-    if (event.ctrlKey || event.altKey || event.metaKey || $("#ask").open) return;
-    const target = event.target;
-    const typing = target.matches("input, select, textarea");
-    const act = {
-      Space: target.matches("button, input[type=radio]") ? null : toggle,
-      ArrowLeft: typing ? null : () => player.seek(player.time - 5),
-      ArrowRight: typing ? null : () => player.seek(player.time + 5),
-      KeyI: () => cut("from", player.time),
-      KeyO: () => cut("to", player.time),
-    }[event.code];
-    if (!act) return;
-    event.preventDefault();
-    act();
-  };
-  document.addEventListener("keydown", keys);
-  const watcher = new ResizeObserver(look);
-  watcher.observe(time);
-  let frame = requestAnimationFrame(function step() {
-    tick();
-    frame = requestAnimationFrame(step);
-  });
-
-  invoke("clip_waves", { path: clip.path }).then((bytes) => {
-    waves = new Uint8Array(bytes);
-    draw();
-  }, () => note("Громкость на шкале не нарисовалась: звук клипа не читается."));
-  player.seek(0);
-  look();
-  replan();
-
-  return async () => {
-    if (exporting) {
-      if (!(await ask("Клип ещё готовится. Бросить его?", "Бросить"))) return false;
-      await invoke("export_cancel");
+    /** The loudest place of the lane between two seconds, from 0 to 1. */
+    function peak(from, to) {
+      const column = (second) => Math.min(COLUMNS - 1, Math.max(0, Math.floor((second / length) * COLUMNS)));
+      let loudest = 0;
+      for (let i = column(from); i <= column(to); i++) loudest = Math.max(loudest, waves[lane * COLUMNS + i]);
+      return loudest / 255;
     }
-    cancelAnimationFrame(frame);
-    clearTimeout(changed.timer);
-    document.removeEventListener("keydown", keys);
-    watcher.disconnect();
-    if (player.context.state !== "closed") await player.close();
-  };
+
+    /** The labels over the tape. One that would lie on another waits until the view is closer. */
+    function drawPlaces(wide) {
+      let free = 0;
+      for (const { second, label } of places) {
+        const middle = share(second) * wide;
+        label.hidden = false;
+        const half = label.offsetWidth / 2;
+        const left = Math.min(Math.max(middle, half), wide - half) - half;
+        label.hidden = middle < 0 || middle > wide || left < free;
+        if (label.hidden) continue;
+        label.style.left = `${left}px`;
+        label.classList.toggle("inside", second >= part.from && second <= part.to);
+        free = left + half * 2;
+      }
+    }
+
+    place = () => {
+      const wide = under.clientWidth;
+      if (!wide || plate.hidden) return;
+      const stacked = getComputedStyle(under).flexDirection === "column";
+      const left = decided ? Math.max(0, share(part.from) * wide - EDGE) : 0;
+      const right = decided ? Math.min(wide, share(part.to) * wide + EDGE) : 0;
+      const own = plate.offsetWidth;
+      const centred = (left + right - own) / 2;
+      const flush = right - own + Math.max(0, wide - right - MARGIN);
+      const least = stacked ? Math.max(0, Math.min(left, wide - own)) : watching.offsetWidth;
+      const x = Math.max(0, Math.min(wide - own, Math.max(least, Math.min(centred, flush))));
+      plate.style.left = `${x}px`;
+      // Where the plate cannot be under the piece a line still leads to it.
+      bridge.hidden = stacked || !decided || right <= 0 || left >= wide;
+      const [begin, end] = [Math.min(left, x), Math.max(right, x + own)];
+      bridge.style.left = `${begin}px`;
+      bridge.style.width = `${end - begin}px`;
+    };
+
+    function tick() {
+      // Playing ends with the chosen piece.
+      if (player.playing && ends && player.time >= part.to) player.stop();
+      const [words, now] = [player.playing ? "Пауза" : "Смотреть", clock(player.time, true)];
+      if (play.textContent !== words) play.textContent = cover.ariaLabel = words;
+      if (reached.textContent !== now) reached.textContent = now;
+      const x = share(player.time);
+      needle.hidden = x < -0.0001 || x > 1.0001;
+      needle.style.left = `${x * 100}%`;
+    }
+
+    // Sending
+    const long = el("span", { className: "long" });
+    const offers = TARGETS.map(([target, name, title]) => button(name, "\u00a0", () => send(target), { title }));
+
+    function choose() {
+      choosing = true;
+      show(long, ...offers);
+      plan();
+    }
+
+    const order = (target) => ({ path: clip.path, from: part.from, to: part.to, volumes: loudness, target });
+
+    /** Tells what each place would get. */
+    let planned = 0;
+    async function plan() {
+      const mine = ++planned;
+      await Promise.all(TARGETS.map(async ([target], index) => {
+        const seconds = part.to - part.from;
+        const [words, fits] = await invoke("export_plan", { order: order(target) }).then(
+          ({ video, sound }) => [size(video ? ((video + sound) * seconds) / 8 : (clip.size * seconds) / length), true],
+          (error) => [String(error), false],
+        );
+        if (mine !== planned) return;
+        offers[index].disabled = !fits;
+        offers[index].lastChild.textContent = words;
+      }));
+      if (mine === planned) place();
+    }
+
+    async function send(target) {
+      if (exporting || !decided) return;
+      const [, name] = TARGETS.find(([other]) => other === target);
+      const made = order(target);
+      exporting = true;
+      choosing = false;
+      player.stop();
+      let cancelled = false;
+      const doing = el("b");
+      const tell = (done) => (doing.textContent = `Делаю для ${name}: ${percent(done)}`);
+      tell(0);
+      const again = button("Ещё раз", null, choose, { className: "harmless" });
+      const progress = new Channel();
+      progress.onmessage = tell;
+      show(el("span", { className: "words" }, doing), button("Отменить", null, () => {
+        cancelled = true;
+        invoke("export_cancel");
+      }));
+      // Every percent read aloud would be too much, the result is worth it.
+      plate.ariaBusy = true;
+      try {
+        const { path, size: bytes, copied } = await invoke("export_run", { order: made, progress });
+        exporting = false;
+        plate.ariaBusy = false;
+        if (closed) return;
+        const reveal = el("button", { className: "plain", textContent: "Показать готовый файл", onclick: () => attempt(() => invoke("export_reveal", { path })) });
+        const copy = button("Скопировать", null, () => attempt(async () => {
+          await invoke("export_copy", { path });
+          note("Скопировано. Вставь клип в чат через Ctrl+V.");
+        }));
+        const left = (clip.size * (made.to - made.from)) / length;
+        show(
+          text(`${copied ? "Скопировано" : "Готово"}, ${size(bytes)}`, copied && target !== "full" ? "Вставь в чат через Ctrl+V" : reveal),
+          copied ? null : copy,
+          clip.size - left > clip.size * WORTH ? button("Оставить только этот кусок", `Освободит ${size(clip.size - left)}`, () => leaveOnly(made)) : null,
+          again);
+      } catch (error) {
+        exporting = false;
+        plate.ariaBusy = false;
+        if (closed) return;
+        if (cancelled) choose();
+        else show(text("Клип не получился", String(error)), button("Повторить", null, () => send(target)), button("Закрыть", null, choose));
+      }
+    }
+
+    async function leaveOnly({ from, to }) {
+      show(text("Оставляю только кусок", "Прежний файл попадёт в корзину"));
+      // The file cannot be replaced while it is being read.
+      await dispose();
+      try {
+        await invoke("clip_keep", { path: clip.path, from, to });
+      } catch (error) {
+        note(String(error));
+        return reopen(clip);
+      }
+      note("Остался только кусок. Прежний файл в корзине.");
+      reopen(clip, { whole: true });
+    }
+
+    // The piece to begin with
+    function decide() {
+      if (decided) return;
+      decided = true;
+      choose();
+      draw();
+      player.seek(part.from);
+    }
+
+    async function listen() {
+      const [bytes, settings] = await Promise.all([invoke("clip_waves", { path: clip.path }), readSettings().then((page) => page.settings, () => null)]);
+      if (closed) return;
+      waves = new Uint8Array(bytes);
+      if (!waves.length) return;
+      const voices = VOICES.map((name) => lanes.findIndex((lane) => lane.name === name)).filter((index) => index >= 0);
+      const source = (voices.length ? voices : [0]).find((index) => loudPlaces(waves, index, length, 1).length);
+      if (source == null) return;
+      places = loudPlaces(waves, source, length).map((second) => ({
+        second,
+        label: el("button", { textContent: `громко, ${clock(second)}`, title: "Взять кусок вокруг этого места", onclick: () => take(second) }),
+      }));
+      labels.replaceChildren(...places.map(({ label }) => label));
+      if (before) return;
+      lane = source;
+      // Nothing moves any more under the hands of whoever has begun to work.
+      if (!whole && !touched && settings?.window.loud_place !== false) take(loudPlaces(waves, source, length, 1)[0]);
+    }
+
+    function take(second) {
+      Object.assign(part, piece(second, length));
+      if (!decided) return;
+      changed();
+      player.seek(part.from);
+    }
+
+    const patience = setTimeout(decide, before || whole ? 0 : PATIENCE);
+    listen()
+      .catch(() => closed || note("Громкость на ленте не нарисовалась: звук клипа не читается."))
+      .finally(() => {
+        if (closed) return;
+        watchLane(lane);
+        decide();
+      });
+    colours(clip).then((read) => {
+      palette = read;
+      draw();
+    }, () => {});
+
+    const keys = (event) => {
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      const target = event.target;
+      const typing = target.matches("input, select");
+      const digit = /^(?:Digit|Numpad)([123])$/.exec(event.code)?.[1];
+      const offer = digit && choosing && !answer ? offers[digit - 1] : null;
+      const act = {
+        Space: target.matches("button") ? null : toggle,
+        ArrowLeft: typing ? null : () => jump(player.time - 5),
+        ArrowRight: typing ? null : () => jump(player.time + 5),
+        KeyI: () => mark("from"),
+        KeyO: () => mark("to"),
+      }[event.code] ?? (offer && (() => offer.click()));
+      if (!act) return;
+      event.preventDefault();
+      touch();
+      act();
+    };
+    document.addEventListener("keydown", keys);
+    const watcher = new ResizeObserver(draw);
+    watcher.observe(time);
+    watcher.observe(plate);
+    let frame = requestAnimationFrame(function step() {
+      tick();
+      frame = requestAnimationFrame(step);
+    });
+    watchLane(lane);
+
+    playing = {
+      isDone: () => !choosing && !exporting,
+      choose,
+    };
+    return async () => {
+      if (touched) remembered.set(key(clip), { part, loudness, lane });
+      place = () => {};
+      cancelAnimationFrame(frame);
+      clearTimeout(changed.timer);
+      clearTimeout(patience);
+      document.removeEventListener("keydown", keys);
+      watcher.disconnect();
+      if (player.context.state !== "closed") await player.close();
+    };
+  }
 }

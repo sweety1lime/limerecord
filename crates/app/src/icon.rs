@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Look {
-    /// Its reels are green while a replay is kept, grey otherwise.
+    /// The stripes are lime while a replay is kept, grey otherwise.
     pub active: bool,
     /// With a red dot.
     pub recording: bool,
@@ -20,7 +20,7 @@ pub fn create(look: Look) -> windows::core::Result<HICON> {
 }
 
 /// The icon as Windows keeps it in resources: a bitmap header, the picture from the bottom up
-/// and a mask, which stays empty because the picture has its own transparency.
+/// and a mask, which stays empty because the whole square is filled.
 fn image(size: usize, look: Look) -> Vec<u8> {
     let mut data = Vec::new();
     for value in [40u32, size as u32, size as u32 * 2, 1 | 32 << 16] {
@@ -29,109 +29,109 @@ fn image(size: usize, look: Look) -> Vec<u8> {
     data.extend([0; 24]);
     for y in (0..size).rev() {
         for x in 0..size {
-            let [red, green, blue, alpha] = pixel(x, y, size, look);
-            data.extend([blue, green, red, alpha]);
+            let [red, green, blue] = pixel(x, y, size, look);
+            data.extend([blue, green, red, 255]);
         }
     }
     data.resize(data.len() + size.div_ceil(32) * 4 * size, 0);
     data
 }
 
-/// Red, green, blue and opacity, smoothed over 64 points.
-fn pixel(x: usize, y: usize, size: usize, look: Look) -> [u8; 4] {
+/// Red, green and blue, smoothed over 64 points.
+fn pixel(x: usize, y: usize, size: usize, look: Look) -> [u8; 3] {
     const POINTS: usize = 8;
-    let mut sum = [0.0f32; 4];
+    let mut sum = [0; 3];
     for i in 0..POINTS * POINTS {
         let place = |at: usize, step: usize| {
             (at as f32 + (step as f32 + 0.5) / POINTS as f32) / size as f32 * 64.0
         };
-        if let Some(colour) = cassette(place(x, i % POINTS), place(y, i / POINTS), size, look) {
-            for (sum, part) in sum.iter_mut().zip(colour) {
-                *sum += part as f32;
-            }
-            sum[3] += 1.0;
+        let colour = tape(place(x, i % POINTS), place(y, i / POINTS), size, look);
+        for (sum, part) in sum.iter_mut().zip(colour) {
+            *sum += usize::from(part);
         }
     }
-    let count = sum[3].max(1.0);
-    let opacity = sum[3] / (POINTS * POINTS) as f32;
-    [
-        (sum[0] / count) as u8,
-        (sum[1] / count) as u8,
-        (sum[2] / count) as u8,
-        (opacity * 255.0) as u8,
-    ]
+    sum.map(|sum| (sum / (POINTS * POINTS)) as u8)
 }
 
-/// The cassette from design/icon on a square of 64 by 64: small as in tray-*.svg, and with room
-/// for the stripes and the slices of lime as in icon.svg. Its grey is seen on a light taskbar and
-/// on a dark one.
-fn cassette(x: f32, y: f32, size: usize, look: Look) -> Option<[u8; 3]> {
-    const BODY: [u8; 3] = [115, 120, 131];
-    const CORNER: f32 = 4.0;
-    const LABEL: [u8; 3] = [251, 252, 252];
-    /// The label and the tracks of a recording: game, voice chat, microphone, the rest.
-    const STRIPES: [[u8; 3]; 5] = [
-        LABEL,
-        [111, 163, 238],
-        [246, 201, 47],
-        [242, 143, 43],
-        [77, 179, 145],
+const BLACK: [u8; 3] = [0; 3];
+const WHITE: [u8; 3] = [255; 3];
+/// Stripes with a replay and without one, from dark to light.
+const SHADES: [([u8; 3], [u8; 3]); 7] = [
+    ([47, 107, 18], [86, 86, 86]),
+    ([62, 138, 12], [107, 107, 107]),
+    ([70, 150, 10], [116, 116, 116]),
+    ([125, 187, 30], [154, 154, 154]),
+    ([165, 220, 40], [196, 196, 196]),
+    ([199, 230, 74], [214, 214, 214]),
+    ([240, 250, 215], [242, 242, 242]),
+];
+
+/// Rows of stripes: from where to where they go down, and for each where it begins, where it ends
+/// and its shade.
+type Row = ((u8, u8), &'static [(u8, u8, usize)]);
+
+/// A piece of the tape in its white frame, on a black square of 64 by 64 that is seen on a light
+/// taskbar and on a dark one. From design/icon: icon.svg, and tray-*.svg where there is less room.
+fn tape(x: f32, y: f32, size: usize, look: Look) -> [u8; 3] {
+    /// The stripes in the frame and those beside it.
+    const LARGE: [Row; 2] = [
+        (
+            (14, 50),
+            &[
+                (24, 29, 3),
+                (29, 33, 4),
+                (33, 35, 6),
+                (35, 41, 5),
+                (41, 44, 4),
+                (44, 47, 2),
+            ],
+        ),
+        (
+            (20, 46),
+            &[
+                (4, 9, 2),
+                (9, 12, 0),
+                (12, 18, 1),
+                (18, 20, 3),
+                (51, 54, 0),
+                (54, 57, 3),
+                (57, 60, 1),
+            ],
+        ),
+    ];
+    const SMALL: [Row; 2] = [
+        (
+            (16, 52),
+            &[(24, 32, 4), (32, 36, 6), (36, 44, 5), (44, 48, 3)],
+        ),
+        ((20, 48), &[(4, 12, 1), (12, 20, 0), (52, 60, 2)]),
     ];
     if look.recording {
-        let distance = (x - 51.0).hypot(y - 50.0);
-        if distance < 11.0 {
-            return Some([229, 72, 59]);
+        let distance = (x - 48.0).hypot(y - 48.0);
+        if distance < 12.0 {
+            return [229, 72, 59];
         }
-        if distance < 14.0 {
-            return None;
+        if distance < 16.2 {
+            return BLACK;
         }
     }
     let is_large = size >= 30;
-    // Left and right, top and bottom.
-    let body = if is_large {
-        [(1.0, 63.0), (9.0, 55.0)]
-    } else {
-        [(0.0, 64.0), (8.0, 56.0)]
-    };
-    let beyond =
-        |at: f32, (low, high): (f32, f32)| (low + CORNER - at).max(at - high + CORNER).max(0.0);
-    if beyond(x, body[0]).hypot(beyond(y, body[1])) > CORNER {
-        return None;
+    let is_in = |at: f32, from: u8, to: u8| (f32::from(from)..f32::from(to)).contains(&at);
+    for ((top, bottom), stripes) in if is_large { LARGE } else { SMALL } {
+        let stripe = stripes.iter().find(|(from, to, _)| is_in(x, *from, *to));
+        if let Some(&(_, _, shade)) = stripe
+            && is_in(y, top, bottom)
+        {
+            let (lime, grey) = SHADES[shade];
+            return if look.active { lime } else { grey };
+        }
     }
-    if is_large && (6.0..58.0).contains(&x) && (13.0..25.0).contains(&y) {
-        return Some(STRIPES[((y - 13.0) / 2.4) as usize % STRIPES.len()]);
-    }
-    if !is_large && (8.0..56.0).contains(&x) && (16.0..24.0).contains(&y) {
-        return Some(LABEL);
-    }
-
-    let (reels, radius) = if is_large {
-        ([19.0, 45.0], 11.0)
+    let is_frame = if is_large {
+        is_in(x, 20, 51) && is_in(y, 10, 54)
     } else {
-        ([20.0, 44.0], 12.0)
+        is_in(x, 20, 52) && is_in(y, 8, 56)
     };
-    let (peel, pith, flesh) = if look.active {
-        ([70, 150, 10], [240, 250, 215], [165, 220, 40])
-    } else {
-        ([122, 127, 136], [236, 238, 240], [180, 186, 194])
-    };
-    let x = (x - reels[(x > 32.0) as usize]) / radius;
-    let y = (y - 40.0) / radius;
-    // The nearest of three lines through the centre.
-    let line = (0..3)
-        .map(|i| {
-            let (sin, cos) = (i as f32 * std::f32::consts::PI / 3.0).sin_cos();
-            (x * cos + y * sin).abs()
-        })
-        .fold(f32::MAX, f32::min);
-    Some(match x.hypot(y) {
-        r if r > 1.0 => BODY,
-        r if !is_large && r > 0.62 => peel,
-        _ if !is_large => flesh,
-        r if r > 0.82 => peel,
-        r if r > 0.68 || line < 0.065 => pith,
-        _ => flesh,
-    })
+    if is_frame { WHITE } else { BLACK }
 }
 
 #[cfg(test)]
@@ -141,12 +141,14 @@ mod tests {
     #[test]
     fn the_smallest_icon_tells_the_states_apart() {
         let at = |x, y, active, recording| pixel(x, y, 16, Look { active, recording });
-        // The corner beside the cassette, its label and the middle of a reel.
-        assert_eq!(at(0, 0, true, false)[3], 0);
-        assert_eq!(at(8, 4, true, false), [251, 252, 252, 255]);
-        assert_eq!(at(5, 10, true, false), [165, 220, 40, 255]);
-        assert_eq!(at(5, 10, false, false), [180, 186, 194, 255]);
-        assert_eq!(at(12, 12, true, true), [229, 72, 59, 255]);
-        assert_eq!(at(12, 12, true, false)[3], 255);
+        // The corner, the frame, a stripe in it and one beside it.
+        assert_eq!(at(0, 0, true, false), [0, 0, 0]);
+        assert_eq!(at(5, 2, true, false), [255, 255, 255]);
+        assert_eq!(at(6, 8, true, false), [165, 220, 40]);
+        assert_eq!(at(6, 8, false, false), [196, 196, 196]);
+        assert_eq!(at(1, 8, true, false), [62, 138, 12]);
+        // The dot, and without it the frame.
+        assert_eq!(at(12, 12, true, true), [229, 72, 59]);
+        assert_eq!(at(12, 12, true, false), [255, 255, 255]);
     }
 }

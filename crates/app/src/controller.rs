@@ -8,18 +8,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use limerecord_common::game::{Detector, Game, folder_name};
 use limerecord_common::paths::{self, Paths};
-use limerecord_common::settings::{Audio, Replay, Settings, Video};
-use limerecord_engine::audio::tracks::{AudioConfig, CurrentGame};
+use limerecord_common::settings::{Audio, Settings, Video};
+use limerecord_engine::audio::tracks::{AudioConfig, RunningGames};
 use limerecord_engine::d3d::{display, displays, graphics_cards};
 use limerecord_engine::encode::EncoderChoice;
 use limerecord_engine::output::{Rest, SavedFile, Saving};
 use limerecord_engine::recorder::{Recorder, RecorderConfig};
 use limerecord_engine::replay::ReplayConfig;
+use limerecord_engine::window::Followed;
 use limerecord_engine::{Error, Result};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
+use crate::history::History;
 use crate::reason::{self, explain};
 use crate::sound::{self, Signal};
 
@@ -35,14 +37,18 @@ const LONGEST_RETRY: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_secs(10 * 60);
 /// A session of this length works. An encoder may open and still fail at its first frame.
 const PROOF: Duration = Duration::from_secs(10);
-/// How long the monitor has to show another size before the session adapts to it.
+/// How long the monitor or the window has to keep another size before the session adapts to it.
 const SETTLED: Duration = Duration::from_secs(2);
 /// Less than this from an earlier session is not worth a file of its own.
 const WORTH: Duration = Duration::from_secs(5);
+/// Pictures between two keyframes. A replay can begin with one of those only, so a short one asks
+/// for as much more: the moment it is for may be the first.
+const KEYFRAMES: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     SaveReplay,
+    SaveShort,
     ToggleRecording,
     ToggleReplay,
     Quit,
@@ -81,7 +87,8 @@ pub struct Status {
 /// The settings a session was started with. It has to be started again when they change.
 #[derive(Clone, PartialEq)]
 struct Plan {
-    replay: Option<Replay>,
+    /// Its length, if one is kept.
+    replay: Option<Duration>,
     video: Video,
     audio: Audio,
 }
@@ -110,25 +117,30 @@ struct Earlier {
 }
 
 /// Why sessions end while the recorder goes on, in words for the middle of a sentence.
-const RESIZED: &str = "сменилось разрешение экрана";
+const RESIZED: &str = "сменился размер картинки";
 const CHANGED: &str = "сменились настройки";
 const SLEPT: &str = "компьютер засыпал";
 const FAILED: &str = "случился сбой";
 
-/// Notices that a game has switched the monitor to a size of its own. The video keeps the size it
-/// began with, and the game lies between black bars until the session begins anew.
+/// Notices that a game has a size of its own, that of its window or the one it has switched the
+/// monitor to. The video keeps the size it began with, and the game lies between black bars until
+/// the session begins anew.
 #[derive(Default)]
 struct Fit {
     /// How long the size has been another one while it mattered.
     other: Duration,
+    /// Which one. A window that is being resized has a new one all the time.
+    size: (u32, u32),
     /// How long ago this session has seen a game.
     game_ago: Option<Duration>,
 }
 
 impl Fit {
-    /// Belongs to every look at the window in front. `game` tells whether that is the game, if one
-    /// runs, and `kept` is the length of the replay. The answer is whether to begin anew.
-    fn look(&mut self, fits: bool, game: Option<bool>, kept: Duration) -> bool {
+    /// Belongs to every look at the window in front. `other` is the size of the picture if it is
+    /// not that of the video. `game` tells whether the window in front is that of the game the
+    /// replay belongs to, if one runs, and `kept` is the length of the replay. The answer is
+    /// whether to begin anew.
+    fn look(&mut self, other: Option<(u32, u32)>, game: Option<bool>, kept: Duration) -> bool {
         self.game_ago = match game {
             Some(true) => Some(Duration::ZERO),
             Some(false) => self.game_ago,
@@ -139,10 +151,14 @@ impl Fit {
             // What is left of a game that has ended stays in one piece until it is outdated.
             None => self.game_ago.is_none_or(|time| time >= kept),
         };
-        if fits || !matters {
+        let Some(size) = other.filter(|_| matters) else {
             self.other = Duration::ZERO;
             return false;
+        };
+        if size != self.size {
+            self.other = Duration::ZERO;
         }
+        self.size = size;
         self.other += LOOK;
         self.other >= SETTLED
     }
@@ -154,7 +170,11 @@ pub struct Controller<E: Fn(Event)> {
     settings_changed: Option<SystemTime>,
     events: E,
     detector: Detector,
-    game: CurrentGame,
+    games: RunningGames,
+    window: Followed,
+    /// The graphics card did not take a video of the size of a window, so it is the whole monitor
+    /// until the settings change or the program starts again.
+    windowless: bool,
     session: Option<Session>,
     recording: bool,
     saving: Vec<(Kind, Saving)>,
@@ -168,8 +188,7 @@ pub struct Controller<E: Fn(Event)> {
     failed: Option<Instant>,
     looked: Option<Instant>,
     playing: Option<Game>,
-    /// When each game was in front for the first time. Its replays begin there.
-    seen: Vec<(Game, Instant)>,
+    history: History,
     fit: Fit,
     status: Status,
 }
@@ -181,7 +200,9 @@ impl<E: Fn(Event)> Controller<E> {
             settings_changed: None,
             events,
             detector: Detector::default(),
-            game: CurrentGame::default(),
+            games: RunningGames::default(),
+            window: Followed::default(),
+            windowless: false,
             session: None,
             recording: false,
             saving: Vec::new(),
@@ -192,7 +213,7 @@ impl<E: Fn(Event)> Controller<E> {
             failed: None,
             looked: None,
             playing: None,
-            seen: Vec::new(),
+            history: History::default(),
             fit: Fit::default(),
             status: Status::default(),
             paths,
@@ -210,7 +231,8 @@ impl<E: Fn(Event)> Controller<E> {
         loop {
             self.tick();
             match commands.recv_timeout(TICK) {
-                Ok(Command::SaveReplay) => self.save_replay(),
+                Ok(Command::SaveReplay) => self.save_replay(false),
+                Ok(Command::SaveShort) => self.save_replay(true),
                 Ok(Command::ToggleRecording) => self.toggle_recording(),
                 Ok(Command::ToggleReplay) => self.toggle_replay(),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -286,53 +308,58 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     fn look_for_game(&mut self) {
-        let playing = self.detector.update(&self.settings.games).cloned();
+        self.detector.update(&self.settings.games);
+        let running: Vec<Game> = self.detector.running().cloned().collect();
+        let in_front = self.detector.is_in_front();
+        let kept = self.settings.replay.length();
+        self.history.look(&running, in_front, Instant::now(), kept);
+        self.games
+            .set(running.iter().map(|game| game.exe.clone()).collect());
+        self.window.set(
+            self.detector
+                .window()
+                .filter(|_| self.settings.video.game_window && !self.windowless),
+        );
+        let playing = running.last().cloned();
         if playing != self.playing {
             self.paths.log(&format!("game: {playing:?}"));
-            self.game.set(playing.as_ref().map(|game| game.exe.clone()));
-            if let Some(game) = &playing
-                && self.seen.iter().all(|(seen, _)| seen != game)
-            {
-                self.seen.push((game.clone(), Instant::now()));
-            }
             self.playing = playing;
         }
-        let game = self.playing.as_ref().map(|_| self.detector.is_in_front());
-        let (fits, kept) = (self.fits(), self.settings.replay.length());
+
+        let game = self
+            .playing
+            .as_ref()
+            .map(|game| in_front && self.history.leads(&game.title, self.replay_begins(kept)));
         // A recording is not cut in two either.
-        if self.fit.look(fits, game, kept) && !self.recording && self.saving.is_empty() {
-            self.paths.log("the monitor has another size now");
+        if self.fit.look(self.other_size(), game, kept) && !self.recording && self.saving.is_empty()
+        {
+            let (width, height) = self.fit.size;
+            self.paths
+                .log(&format!("the picture is {width}x{height} now"));
             self.end_session(RESIZED);
         }
     }
 
-    /// When the game was in front for the first time. The desktop from before is none of its replay.
-    fn game_began(&self) -> Option<Instant> {
-        let playing = self.playing.as_ref()?;
-        let (_, since) = self.seen.iter().find(|(game, _)| game == playing)?;
-        Some(*since)
-    }
-
-    /// Where a replay of this moment begins.
-    fn replay_begins(&self) -> Option<Instant> {
+    /// Where a replay of this length begins that is saved now.
+    fn replay_begins(&self, length: Duration) -> Option<Instant> {
         // `None` when Windows itself has not been running for so long.
-        let last = Instant::now().checked_sub(self.settings.replay.length());
-        last.max(self.game_began())
+        let last = Instant::now().checked_sub(length);
+        last.max(self.history.began(last))
     }
 
     fn forget_outdated(&mut self) {
-        let since = self.replay_begins();
+        // By age alone. Where a replay begins can still move back, to the game before this one.
+        let since = Instant::now().checked_sub(self.settings.replay.length());
         let wanted = self.settings.replay.enabled;
         self.earlier
             .retain_mut(|earlier| wanted && earlier.rest.trim(since) >= WORTH);
     }
 
-    /// Whether the monitor still has the size of the video.
-    fn fits(&self) -> bool {
-        self.session.as_ref().is_none_or(|session| {
-            let recorder = &session.recorder;
-            recorder.monitor_size() == (recorder.width, recorder.height)
-        })
+    /// Size of the picture, unless it is that of the video.
+    fn other_size(&self) -> Option<(u32, u32)> {
+        let recorder = &self.session.as_ref()?.recorder;
+        let size = recorder.picture_size();
+        (size != (recorder.width, recorder.height)).then_some(size)
     }
 
     fn read_settings(&mut self) {
@@ -341,6 +368,7 @@ impl<E: Fn(Event)> Controller<E> {
         match result {
             Ok(settings) => {
                 self.settings = settings;
+                self.windowless = false;
                 self.forget_failures();
                 (self.events)(Event::Settings(Box::new(self.settings.clone())));
             }
@@ -398,8 +426,9 @@ impl<E: Fn(Event)> Controller<E> {
 
     fn plan(&self) -> Plan {
         let settings = self.settings.clone();
+        let replay = &settings.replay;
         Plan {
-            replay: Some(settings.replay).filter(|replay| replay.enabled),
+            replay: replay.enabled.then(|| replay.length()),
             video: settings.video,
             audio: settings.audio,
         }
@@ -408,12 +437,22 @@ impl<E: Fn(Event)> Controller<E> {
     /// Whether it worked.
     fn start_session(&mut self, plan: Plan) -> bool {
         let begun = Instant::now();
-        match self.open_recorder(&plan) {
+        let mut opened = self.open_recorder(&plan);
+        if let Err(e @ Error::Encoder { .. }) = &opened
+            && self.window.is_set()
+        {
+            self.give_up_window(&e.to_string());
+            opened = self.open_recorder(&plan);
+            // If that does not work either, the window was not to blame.
+            self.windowless = opened.is_ok();
+        }
+        match opened {
             Ok(recorder) => {
                 self.paths.log(&format!(
-                    "session: {}x{} {}, GPU priority {}, ready in {} ms",
+                    "session: {}x{}{} {}, GPU priority {}, ready in {} ms",
                     recorder.width,
                     recorder.height,
+                    if recorder.of_window { " window" } else { "" },
                     recorder.encoder.name,
                     recorder.gpu_priority,
                     begun.elapsed().as_millis()
@@ -435,21 +474,31 @@ impl<E: Fn(Event)> Controller<E> {
         }
     }
 
+    /// Not every graphics card has been tried with every size. The whole monitor works.
+    fn give_up_window(&mut self, why: &str) {
+        self.paths.log(&format!(
+            "recording the whole monitor instead of the window: {why}"
+        ));
+        self.windowless = true;
+        self.window.set(None);
+    }
+
     fn open_recorder(&self, plan: &Plan) -> Result<Recorder> {
         Recorder::start(RecorderConfig {
             display: display(plan.video.monitor)?,
+            window: self.window.clone(),
             fps: plan.video.fps,
             encoder: Some(plan.video.encoder.as_str())
                 .filter(|name| !name.is_empty())
                 .map(EncoderChoice::named),
             audio: Some(AudioConfig {
-                game: self.game.clone(),
+                games: self.games.clone(),
                 voice: plan.audio.voice.clone(),
                 microphone: plan.audio.microphone,
                 ..Default::default()
             }),
-            replay: plan.replay.as_ref().map(|replay| ReplayConfig {
-                length: replay.length(),
+            replay: plan.replay.map(|length| ReplayConfig {
+                length,
                 directory: self.paths.buffer.clone(),
             }),
         })
@@ -462,6 +511,8 @@ impl<E: Fn(Event)> Controller<E> {
         };
         let recorded = std::mem::take(&mut self.recording);
         let by_itself = !session.recorder.is_running();
+        let young = session.begun.elapsed() < PROOF;
+        let of_window = session.recorder.of_window;
         let ended = session.recorder.finish();
         for (kind, saving) in std::mem::take(&mut self.saving) {
             self.report(kind, saving.wait());
@@ -499,6 +550,10 @@ impl<E: Fn(Event)> Controller<E> {
                 }
             }
             Err(e) => {
+                // An encoder may open and still refuse its first picture.
+                if young && of_window {
+                    self.give_up_window(&e.to_string());
+                }
                 // After a bug nothing may be left to tell what has become of it.
                 let recording = ended
                     .recording
@@ -516,25 +571,37 @@ impl<E: Fn(Event)> Controller<E> {
         }
     }
 
-    fn save_replay(&mut self) {
-        let since = self.replay_begins();
+    /// The whole replay, or only its last seconds.
+    fn save_replay(&mut self, short: bool) {
+        let replay = &self.settings.replay;
+        let since = self.replay_begins(if short {
+            replay.short_length() + KEYFRAMES
+        } else {
+            replay.length()
+        });
+        let folder = self.history.owner(since).map(String::from);
         let mut parts = Vec::new();
         let mut broken = "";
-        for Earlier {
-            mut rest,
-            name,
-            why,
-        } in std::mem::take(&mut self.earlier)
-        {
-            if rest.trim(since) >= WORTH {
+        for Earlier { rest, name, why } in &self.earlier {
+            if rest.length(since) >= WORTH {
                 broken = why;
-                parts.push(self.file(&name).and_then(|path| rest.save(&path, since)));
+                let path = self.file(folder.as_deref(), name);
+                parts.push(path.and_then(|path| rest.save(&path, since)));
             }
         }
+        // A short one leaves them for the whole one, which may be wanted next.
+        if !short {
+            self.earlier.clear();
+        }
         if let Some(session) = self.session.as_ref().filter(|s| s.plan.replay.is_some()) {
-            let path = self.file(&replay_name());
-            parts
-                .push(path.and_then(|path| session.recorder.save_replay(&path, self.game_began())));
+            let path = self.file(folder.as_deref(), &replay_name());
+            // The whole one is as long as the recorder keeps it, up to a keyframe more.
+            let since = if short {
+                since
+            } else {
+                self.history.began(since)
+            };
+            parts.push(path.and_then(|path| session.recorder.save_replay(&path, since)));
         }
         if parts.is_empty() {
             let text = match &self.failure {
@@ -577,7 +644,7 @@ impl<E: Fn(Event)> Controller<E> {
             return;
         }
         // The video keeps the size it begins with.
-        if self.detector.is_in_front() && !self.fits() {
+        if self.detector.is_in_front() && self.other_size().is_some() {
             self.end_session(RESIZED);
         }
         if self.session.is_none() {
@@ -590,8 +657,9 @@ impl<E: Fn(Event)> Controller<E> {
         let Some(session) = &self.session else {
             return;
         };
+        let game = self.playing.as_ref().map(|game| game.title.as_str());
         let started = self
-            .file(&format!("Запись {}", paths::time_name()))
+            .file(game, &format!("Запись {}", paths::time_name()))
             .and_then(|path| session.recorder.start_recording(&path));
         match started {
             Ok(()) => {
@@ -611,9 +679,9 @@ impl<E: Fn(Event)> Controller<E> {
     }
 
     /// A new file in the folder of the game.
-    fn file(&self, name: &str) -> Result<PathBuf> {
-        let folder = paths::clips(&self.settings).join(match &self.playing {
-            Some(game) => folder_name(&game.title),
+    fn file(&self, game: Option<&str>, name: &str) -> Result<PathBuf> {
+        let folder = paths::clips(&self.settings).join(match game {
+            Some(title) => folder_name(title),
             None => "Рабочий стол".into(),
         });
         fs::create_dir_all(&folder)?;
@@ -722,7 +790,8 @@ mod tests {
     /// Lets that many seconds pass and tells whether the session began anew at the last one.
     fn pass(fit: &mut Fit, seconds: u64, fits: bool, game: Option<bool>) -> bool {
         let kept = Duration::from_secs(300);
-        let answers: Vec<_> = (0..seconds).map(|_| fit.look(fits, game, kept)).collect();
+        let other = (!fits).then_some((1440, 1080));
+        let answers: Vec<_> = (0..seconds).map(|_| fit.look(other, game, kept)).collect();
         let (last, others) = answers.split_last().unwrap();
         assert!(!others.contains(&true), "{answers:?}");
         *last
@@ -737,6 +806,14 @@ mod tests {
         assert!(!pass(&mut fit, 1, false, Some(true)));
         assert!(!pass(&mut fit, 1, true, Some(true)));
         assert!(pass(&mut fit, 2, false, Some(true)));
+
+        // Dragged by its corner, a window has a new size at every look.
+        let mut fit = Fit::default();
+        let kept = Duration::from_secs(300);
+        for width in 1000..1100 {
+            assert!(!fit.look(Some((width, 720)), Some(true), kept));
+        }
+        assert!(fit.look(Some((1099, 720)), Some(true), kept));
     }
 
     #[test]

@@ -101,34 +101,38 @@ impl Rest {
 
     /// Drops what came before `since` and tells how much there is after it.
     pub fn trim(&mut self, since: Option<Instant>) -> Duration {
+        self.buffer.forget(self.ticks(since));
+        self.length(since)
+    }
+
+    /// How much there is after `since`.
+    pub fn length(&self, since: Option<Instant>) -> Duration {
         let (from, end) = (self.ticks(since), self.ticks(Some(self.ended)));
-        self.buffer.forget(from);
         let length = self.buffer.start().map_or(0, |start| end - start.max(from));
         self.buffer.streams()[0].duration(length.max(0))
     }
 
     /// Writes what came after `since` to a file, in the background.
-    pub fn save(self, path: &Path, since: Option<Instant>) -> Result<Saving> {
+    pub fn save(&self, path: &Path, since: Option<Instant>) -> Result<Saving> {
         let (reply, result) = mpsc::channel();
         let path = path.to_path_buf();
+        let streams = Arc::clone(self.buffer.streams());
+        let from = self.ticks(since);
+        let clip = self.buffer.clip(from, from).ok_or(Error::NothingYet)?;
+        let (length, ended) = (self.ended - self.started, self.ended);
         thread::Builder::new()
             .name("replay".into())
             .spawn(move || {
-                let _ = reply.send(self.write(&path, since));
+                let saved = write_replay(&streams, &path, &End::new(&streams, length), clip);
+                if saved.is_ok() {
+                    // Among other files it belongs where it ended, not where it was saved.
+                    let ended = SystemTime::now() - ended.elapsed();
+                    let file = File::options().write(true).open(&path);
+                    let _ = file.and_then(|file| file.set_modified(ended));
+                }
+                let _ = reply.send(saved);
             })?;
         Ok(Saving(result))
-    }
-
-    fn write(&self, path: &Path, since: Option<Instant>) -> Result<SavedFile> {
-        let (streams, from) = (self.buffer.streams(), self.ticks(since));
-        let clip = self.buffer.clip(from, from).ok_or(Error::NothingYet)?;
-        let end = End::new(streams, self.ended - self.started);
-        let saved = write_replay(streams, path, &end, clip)?;
-        // Among other files it belongs where it ended, not where it was saved.
-        let ended = SystemTime::now() - self.ended.elapsed();
-        let file = File::options().write(true).open(path);
-        let _ = file.and_then(|file| file.set_modified(ended));
-        Ok(saved)
     }
 
     /// A moment in the time base of the video, or the beginning.
@@ -939,9 +943,16 @@ pub(crate) mod tests {
         next.play(10);
         assert_eq!(rest.trim(None), Duration::from_secs(20));
         assert_eq!(rest.trim(Some(at(5))), Duration::from_secs(15));
+        // A few seconds first, and then everything all the same.
+        let short = folder.0.join("short.mp4");
+        assert_eq!(rest.length(Some(at(14))), Duration::from_secs(6));
+        let saving = rest.save(&short, Some(at(14))).unwrap();
         let path = folder.0.join("a.mp4");
         rest.save(&path, Some(at(5))).unwrap().wait().unwrap();
         assert_clip(&path, 63, 200);
+        saving.wait().unwrap();
+        assert_clip(&short, 147, 200);
+        drop(rest);
         assert!(next.trouble.replay.get().is_none());
         next.finish();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);

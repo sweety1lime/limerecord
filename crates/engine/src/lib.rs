@@ -20,5 +20,6 @@ mod priority;
 pub mod recorder;
 pub mod replay;
 pub mod usage;
+pub mod window;
 
 pub use error::{Error, Result};

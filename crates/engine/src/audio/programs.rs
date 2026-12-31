@@ -50,7 +50,7 @@ pub(super) struct Program {
 /// Executable names, compared without regard to case.
 #[derive(Debug, Clone)]
 pub(super) struct Rules {
-    pub game: Option<String>,
+    pub games: Vec<String>,
     pub voice: Vec<String>,
     pub ignored: Vec<String>,
 }
@@ -61,11 +61,7 @@ impl Rules {
     }
 
     fn role(&self, name: &str) -> Option<Role> {
-        if self
-            .game
-            .as_ref()
-            .is_some_and(|g| g.eq_ignore_ascii_case(name))
-        {
+        if self.games.iter().any(|g| g.eq_ignore_ascii_case(name)) {
             Some(Role::Game)
         } else if self.voice.iter().any(|v| v.eq_ignore_ascii_case(name)) {
             Some(Role::Voice)
@@ -382,7 +378,7 @@ mod tests {
             created: 1000,
         });
         let rules = Rules {
-            game: Some("game.exe".into()),
+            games: ["game.exe", "idle.exe"].map(String::from).into(),
             voice: vec!["discord.exe".into()],
             ignored: vec!["audiodg.exe".into()],
         };
@@ -411,6 +407,19 @@ mod tests {
         assert_eq!(
             chosen(&list, &[11, 21, 31]),
             [(10, Role::Voice), (20, Role::Game), (31, Role::Other)]
+        );
+    }
+
+    #[test]
+    fn two_games_share_the_track() {
+        let list = [
+            (10, 0, "game.exe"),
+            (20, 0, "Idle.exe"),
+            (21, 20, "game.exe"),
+        ];
+        assert_eq!(
+            chosen(&list, &[10, 20, 21]),
+            [(10, Role::Game), (20, Role::Game)]
         );
     }
 

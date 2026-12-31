@@ -45,6 +45,7 @@ const FOLDER: usize = 4;
 const OPEN: usize = 5;
 const AUTOSTART: usize = 6;
 const QUIT: usize = 7;
+const SAVE_SHORT: usize = 8;
 
 /// Lets other threads tell the tray that there is something to pick up.
 #[derive(Clone, Copy)]
@@ -186,9 +187,12 @@ impl Tray {
                 Event::Welcome => {
                     let keys = &self.settings.hotkeys;
                     let text = format!(
-                        "{} сохраняет откат, {} начинает и останавливает запись. Остальное в \
-                         меню значка рядом с часами.",
-                        keys.save_replay, keys.record
+                        "{} сохраняет откат, {} короткий откат на {} с, {} начинает и \
+                         останавливает запись. Остальное в меню значка рядом с часами.",
+                        keys.save_replay,
+                        keys.save_short,
+                        self.settings.replay.short_seconds,
+                        keys.record
                     );
                     self.notice(NIIF_INFO, "LimeRecord работает", &text);
                 }
@@ -237,13 +241,21 @@ impl Tray {
             return;
         }
         let mut taken = Vec::new();
-        for (id, hotkey) in [(SAVE_REPLAY, &wanted.save_replay), (RECORD, &wanted.record)] {
+        let all = [
+            (SAVE_REPLAY, &wanted.save_replay),
+            (SAVE_SHORT, &wanted.save_short),
+            (RECORD, &wanted.record),
+        ];
+        // All of them first: a key may have moved from one to another.
+        if self.hotkeys.is_some() {
+            for (id, _) in all {
+                let _ = unsafe { UnregisterHotKey(Some(self.window), id as i32) };
+            }
+        }
+        for (id, hotkey) in all {
             let hotkey::Hotkey { modifiers, key, .. } = hotkey;
             let (window, id) = (Some(self.window), id as i32);
             unsafe {
-                if self.hotkeys.is_some() {
-                    let _ = UnregisterHotKey(window, id);
-                }
                 if RegisterHotKey(window, id, *modifiers | MOD_NOREPEAT, *key).is_err() {
                     taken.push(hotkey.to_string());
                 }
@@ -279,7 +291,7 @@ impl Tray {
             "Начать запись"
         };
         let line = (MF_SEPARATOR, 0, String::new());
-        let items: [(MENU_ITEM_FLAGS, usize, String); 11] = [
+        let items: [(MENU_ITEM_FLAGS, usize, String); 12] = [
             (MF_GRAYED, 0, summary),
             line.clone(),
             (MF_DEFAULT, OPEN, "Открыть LimeRecord".into()),
@@ -287,6 +299,14 @@ impl Tray {
                 enabled(status.ready),
                 SAVE_REPLAY,
                 format!("Сохранить откат\t{}", keys.save_replay),
+            ),
+            (
+                enabled(status.ready),
+                SAVE_SHORT,
+                format!(
+                    "Сохранить короткий откат, {} с\t{}",
+                    self.settings.replay.short_seconds, keys.save_short
+                ),
             ),
             (MF_STRING, RECORD, format!("{record}\t{}", keys.record)),
             (
@@ -317,6 +337,7 @@ impl Tray {
     fn choose(&mut self, item: usize) {
         match item {
             SAVE_REPLAY => self.command(Command::SaveReplay),
+            SAVE_SHORT => self.command(Command::SaveShort),
             RECORD => self.command(Command::ToggleRecording),
             REPLAY => self.command(Command::ToggleReplay),
             QUIT => self.command(Command::Quit),

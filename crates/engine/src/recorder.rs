@@ -28,6 +28,7 @@ use crate::output::{Ending, Message, Output, Rest, SavedFile, Saving, Trouble};
 use crate::pacing::FrameClock;
 use crate::priority::{RaisedProcess, RealtimeThread};
 use crate::replay::ReplayConfig;
+use crate::window::{Followed, PhysicalPixels};
 use crate::{Error, Result, audio};
 
 /// Packets the output may lag behind: about ten seconds of 60 fps video and five sound tracks.
@@ -41,6 +42,8 @@ const STANDSTILL: Duration = Duration::from_secs(10);
 
 pub struct RecorderConfig {
     pub display: Display,
+    /// The window to record instead of the monitor, as long as it is there to be seen.
+    pub window: Followed,
     pub fps: u32,
     /// `None` picks the encoder that fits the monitor's GPU.
     pub encoder: Option<EncoderChoice>,
@@ -59,13 +62,15 @@ pub struct Recorder {
     messages: Option<SyncSender<Message>>,
     trouble: Arc<Trouble>,
     /// See [`pack`].
-    monitor: Arc<AtomicU64>,
+    picture: Arc<AtomicU64>,
     /// When capturing began.
     pub started: Instant,
     pub encoder: EncoderChoice,
-    /// Size of the video. It stays the same when the monitor changes its mode.
+    /// Size of the video. It stays the same when the monitor or the window changes its own.
     pub width: u32,
     pub height: u32,
+    /// Whether the video began as that of a window.
+    pub of_window: bool,
     /// Whether Windows let the process run its GPU work ahead of the game's.
     pub gpu_priority: bool,
     _priority: RaisedProcess,
@@ -120,8 +125,13 @@ impl Recorder {
         let gpu = Gpu::new(&config.display.adapter)?;
         let gpu_priority = gpu.raise_priority();
         let duplication = Duplication::new(&config.display, &gpu.device)?;
-        let (width, height) = even(duplication.width, duplication.height);
-        let monitor = Arc::new(AtomicU64::new(pack(width, height)));
+        let area = {
+            let _pixels = PhysicalPixels::enter();
+            config.window.area(duplication.screen())
+        };
+        let (width, height) = even(area.size);
+        let of_window = area.size != [duplication.width, duplication.height];
+        let picture = Arc::new(AtomicU64::new(pack(width, height)));
         let converter = Converter::new(&gpu.device, width, height)?;
         let pool = FramePool::new(&gpu.device, width, height)?;
 
@@ -181,7 +191,8 @@ impl Recorder {
             clock: FrameClock::new(config.fps, start)?,
             fps: config.fps,
             stop: Arc::clone(&stop),
-            monitor: Arc::clone(&monitor),
+            window: config.window,
+            picture: Arc::clone(&picture),
             frames: frames_in,
         };
         Ok(Self {
@@ -196,11 +207,12 @@ impl Recorder {
             }),
             messages: Some(packets_in),
             trouble,
-            monitor,
+            picture,
             started: start,
             encoder,
             width,
             height,
+            of_window,
             gpu_priority,
             _priority: priority,
         })
@@ -214,10 +226,10 @@ impl Recorder {
             .is_some_and(|t| !t.capture.is_finished() && !t.output.is_finished())
     }
 
-    /// Size of the monitor now, comparable to that of the video. When a game has changed it, the
-    /// picture lies between black bars.
-    pub fn monitor_size(&self) -> (u32, u32) {
-        let size = self.monitor.load(Ordering::Relaxed);
+    /// Size of what is recorded now, the monitor or the window, comparable to that of the video.
+    /// When it has become another one, the picture lies between black bars.
+    pub fn picture_size(&self) -> (u32, u32) {
+        let size = self.picture.load(Ordering::Relaxed);
         ((size >> 32) as u32, size as u32)
     }
 
@@ -355,7 +367,7 @@ fn open_encoder(
 }
 
 /// NV12 stores colour once per 2x2 block, so the video needs even sides.
-fn even(width: u32, height: u32) -> (u32, u32) {
+fn even([width, height]: [u32; 2]) -> (u32, u32) {
     (width & !1, height & !1)
 }
 
@@ -372,13 +384,15 @@ struct Capture {
     clock: FrameClock,
     fps: u32,
     stop: Arc<AtomicBool>,
-    monitor: Arc<AtomicU64>,
+    window: Followed,
+    picture: Arc<AtomicU64>,
     frames: SyncSender<(EncoderFrame, i64)>,
 }
 
 impl Capture {
     fn run(mut self) -> Result<CaptureStats> {
         let _priority = RealtimeThread::enter();
+        let _pixels = PhysicalPixels::enter();
         let mut stats = CaptureStats::default();
         // The latest picture. While the desktop stays the same it is sent again, which costs no
         // conversion at all.
@@ -391,14 +405,13 @@ impl Capture {
             match self.duplication.acquire()? {
                 Frame::New(image) => {
                     let frame = self.pool.frame()?;
-                    let (texture, slice) = frame.texture();
                     self.converter.convert(
                         &self.gpu.device,
                         &self.gpu.context,
                         image.texture(),
+                        self.window.area(image.screen()),
                         image.pointer(),
-                        texture,
-                        slice,
+                        frame.texture(),
                     )?;
                     latest = Some(frame);
                     stats.new += 1;
@@ -406,8 +419,8 @@ impl Capture {
                 Frame::Unchanged => stats.unchanged += 1,
                 Frame::Unavailable => stats.unavailable += 1,
             }
-            let (width, height) = even(self.duplication.width, self.duplication.height);
-            self.monitor.store(pack(width, height), Ordering::Relaxed);
+            let (width, height) = even(self.window.area(self.duplication.screen()).size);
+            self.picture.store(pack(width, height), Ordering::Relaxed);
 
             // Slots that ran out meanwhile hold the same picture, which keeps the frame rate
             // constant. After more than a second they stay a gap.

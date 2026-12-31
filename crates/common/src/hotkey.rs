@@ -30,6 +30,13 @@ const NAMED: [(&str, u16); 9] = [
     ("Pause", VK_PAUSE.0),
 ];
 
+impl Hotkey {
+    /// Whether both stand for the same keys, however they are written.
+    pub fn is_same(&self, other: &Self) -> bool {
+        (self.modifiers, self.key) == (other.modifiers, other.key)
+    }
+}
+
 impl FromStr for Hotkey {
     type Err = String;
 

@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{Interface, PCSTR, s};
 
 use crate::pointer::{Pointer, PointerShape};
+use crate::window::Area;
 use crate::{Error, Result};
 
 const SHADER: &str = r#"
@@ -47,16 +48,19 @@ cbuffer Conversion : register(b0)
     float4 chroma_u;
     float4 chroma_v;
     uint2 blocks;     // output size / 2
-    int2 source_size;
+    int2 source_size;      // the part of the desktop that is shown
     int2 pointer_origin;
     int2 pointer_size; // zero without a pointer
     float2 picture_origin; // where the scaled picture starts in the output
     float2 scale;          // source pixels per output pixel
+    int2 source_origin;    // where that part starts
+    int2 unused;
 };
 
-// The desktop with the pointer on it.
-float3 desktop_at(int2 position)
+// The desktop with the pointer on it. Beyond the monitor it is black.
+float3 desktop_at(int2 place)
 {
+    int2 position = place + source_origin;
     float3 rgb = source.Load(int3(position, 0)).rgb;
     int2 inside = position - pointer_origin;
     if (all(inside >= 0) && all(inside < pointer_size))
@@ -71,7 +75,7 @@ float3 desktop_at(int2 position)
 }
 
 #ifdef SCALED
-// The monitor no longer has the size of the video: fit its picture, with black bars around it.
+// The source does not have the size of the video: fit its picture, with black bars around it.
 float3 rgb_at(uint2 position)
 {
     float2 at = (float2(position) + 0.5 - picture_origin) * scale - 0.5;
@@ -135,6 +139,8 @@ struct Constants {
     pointer_size: [i32; 2],
     picture_origin: [f32; 2],
     scale: [f32; 2],
+    source_origin: [i32; 2],
+    unused: [i32; 2],
 }
 
 impl Constants {
@@ -166,11 +172,15 @@ impl Constants {
             pointer_size: [0; 2],
             picture_origin: [0.0; 2],
             scale: [1.0; 2],
+            source_origin: [0; 2],
+            unused: [0; 2],
         }
     }
 
-    /// Fits a source of this size into the output, keeping its proportions.
-    fn fit(&mut self, source: [u32; 2]) {
+    /// Fits this part of the desktop into the output, keeping its proportions.
+    fn fit(&mut self, area: Area) {
+        let source = area.size;
+        self.source_origin = area.origin;
         let output = self.blocks.map(|b| (b * 2) as f32);
         self.source_size = source.map(|s| s as i32);
         if self.covers(source) {
@@ -235,27 +245,25 @@ impl Converter {
         })
     }
 
-    /// Converts `source`, a BGRA texture created with `D3D11_BIND_SHADER_RESOURCE`, with `pointer`
-    /// drawn on it, into array slice `slice` of the NV12 texture `target`, created with
-    /// `D3D11_BIND_UNORDERED_ACCESS`.
+    /// Converts the `area` of `source`, a BGRA texture created with `D3D11_BIND_SHADER_RESOURCE`,
+    /// with `pointer` drawn on it, into an NV12 texture, created with
+    /// `D3D11_BIND_UNORDERED_ACCESS`. `target` is that texture and the slice of its array.
     pub fn convert(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
+        area: Area,
         pointer: &Pointer,
-        target: &ID3D11Texture2D,
-        slice: u32,
+        (target, slice): (&ID3D11Texture2D, u32),
     ) -> Result<()> {
         let mut values = self.values;
+        values.fit(area);
         if self
             .source
             .as_ref()
             .is_none_or(|(texture, _)| texture != source)
         {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { source.GetDesc(&mut desc) };
-            values.fit([desc.Width, desc.Height]);
             self.source = Some((source.clone(), shader_view(device, source)?));
         }
 
@@ -573,9 +581,9 @@ mod tests {
                 &gpu.device,
                 &gpu.context,
                 &source,
+                whole([WIDTH, HEIGHT]),
                 &Pointer::default(),
-                &target,
-                0,
+                (&target, 0),
             )
             .expect("conversion");
 
@@ -607,15 +615,29 @@ mod tests {
         }
     }
 
+    fn whole(size: [usize; 2]) -> Area {
+        Area {
+            origin: [0, 0],
+            size: size.map(|side| side as u32),
+        }
+    }
+
     /// Luma of a grey desktop of `size` after conversion into the 8x4 output.
     fn convert_grey(size: [usize; 2], grey: u8, pointer: &Pointer) -> Vec<u8> {
+        let desktop = vec![grey; size[0] * size[1]];
+        convert_area(size, &desktop, whole(size), pointer)
+    }
+
+    /// The same for a part of a desktop with these levels of grey.
+    fn convert_area(size: [usize; 2], greys: &[u8], area: Area, pointer: &Pointer) -> Vec<u8> {
+        let pixels: Vec<u8> = greys.iter().flat_map(|&g| [g, g, g, 255]).collect();
         let gpu = Gpu::warp().expect("WARP device");
         let source = texture(
             &gpu,
             size,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            Some(&[grey, grey, grey, 255].repeat(size[0] * size[1])),
+            Some(&pixels),
         );
         let target = texture(
             &gpu,
@@ -626,7 +648,14 @@ mod tests {
         );
         Converter::new(&gpu.device, WIDTH as u32, HEIGHT as u32)
             .expect("converter")
-            .convert(&gpu.device, &gpu.context, &source, pointer, &target, 0)
+            .convert(
+                &gpu.device,
+                &gpu.context,
+                &source,
+                area,
+                pointer,
+                (&target, 0),
+            )
             .expect("conversion");
         read_nv12(&gpu, &target).0
     }
@@ -682,6 +711,67 @@ mod tests {
         let luma = convert_grey([16, 8], 200, &Pointer::default());
         assert!(luma.iter().all(|&y| y == luma[0]));
         assert_luma(luma[0], 200.0, "scaled down");
+    }
+
+    #[test]
+    fn shows_only_the_window() {
+        let size = [20, 10];
+        let grey = |x: i32, y: i32| (x * 10 + y) as u8;
+        let desktop: Vec<u8> = (0..size[1] as i32)
+            .flat_map(|y| (0..size[0] as i32).map(move |x| grey(x, y)))
+            .collect();
+        // The pointer lies on the desktop, not on the window.
+        let pointer = Pointer {
+            visible: true,
+            position: [7, 4],
+            shape: Some(Arc::new(PointerShape {
+                width: 1,
+                height: 1,
+                blend: vec![[255; 4]],
+                invert: vec![[0; 4]],
+            })),
+        };
+        // The second one reaches beyond the edge of the monitor.
+        for origin in [[5, 3], [15, 8], [-2, -1]] {
+            let area = Area {
+                origin,
+                size: [WIDTH as u32, HEIGHT as u32],
+            };
+            let luma = convert_area(size, &desktop, area, &pointer);
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let at = [origin[0] + x as i32, origin[1] + y as i32];
+                    let want = match at {
+                        [7, 4] => 255.0,
+                        [x @ 0..20, y @ 0..10] => grey(x, y) as f64,
+                        _ => 0.0,
+                    };
+                    assert_luma(luma[y * WIDTH + x], want, &format!("{at:?}"));
+                }
+            }
+        }
+        // Half the size of the output: scaled up, and nothing from outside gets in.
+        let mut desktop = vec![250; size[0] * size[1]];
+        for (x, y) in [
+            (6, 4),
+            (7, 4),
+            (8, 4),
+            (9, 4),
+            (6, 5),
+            (7, 5),
+            (8, 5),
+            (9, 5),
+        ] {
+            desktop[y * size[0] + x] = 100;
+        }
+        let area = Area {
+            origin: [6, 4],
+            size: [4, 2],
+        };
+        let luma = convert_area(size, &desktop, area, &Pointer::default());
+        for (index, &got) in luma.iter().enumerate() {
+            assert_luma(got, 100.0, &format!("pixel {index}"));
+        }
     }
 
     fn texture(

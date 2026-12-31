@@ -37,6 +37,8 @@ pub struct Settings {
 pub struct Replay {
     pub enabled: bool,
     pub minutes: f64,
+    /// Length of the short replay, which has a hotkey of its own.
+    pub short_seconds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +46,8 @@ pub struct Replay {
 pub struct Video {
     pub fps: u32,
     pub monitor: usize,
+    /// Whether a game in a window is recorded without the desktop around it.
+    pub game_window: bool,
     pub encoder: String,
 }
 
@@ -72,8 +76,13 @@ pub enum Format {
 #[serde(default, deny_unknown_fields)]
 pub struct Hotkeys {
     pub save_replay: Hotkey,
+    pub save_short: Hotkey,
     pub record: Hotkey,
 }
+
+/// What the short replay is saved with, unless the file says otherwise: the first that is free. A
+/// file from before there was this hotkey may use one of them for something else.
+const SAVE_SHORT: [&str; 3] = ["Ctrl+Shift+F8", "Ctrl+Shift+F7", "Ctrl+Shift+F11"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -93,6 +102,7 @@ impl Default for Replay {
         Self {
             enabled: true,
             minutes: 5.0,
+            short_seconds: 30,
         }
     }
 }
@@ -102,6 +112,7 @@ impl Default for Video {
         Self {
             fps: 60,
             monitor: 0,
+            game_window: true,
             encoder: String::new(),
         }
     }
@@ -141,6 +152,7 @@ impl Default for Hotkeys {
         let parse = |text: &str| text.parse().expect("a valid hotkey");
         Self {
             save_replay: parse("Ctrl+Shift+F10"),
+            save_short: parse(SAVE_SHORT[0]),
             record: parse("Ctrl+Shift+F9"),
         }
     }
@@ -155,6 +167,27 @@ impl Default for Sounds {
 impl Replay {
     pub fn length(&self) -> Duration {
         Duration::from_secs_f64(self.minutes * 60.0)
+    }
+
+    pub fn short_length(&self) -> Duration {
+        Duration::from_secs(self.short_seconds.into())
+    }
+}
+
+impl Hotkeys {
+    fn find_short(&mut self, file: &str) {
+        let named = file.parse::<DocumentMut>().is_ok_and(|file| {
+            let hotkeys = file.get("hotkeys").and_then(|item| item.as_table_like());
+            hotkeys.is_some_and(|hotkeys| hotkeys.contains_key("save_short"))
+        });
+        if named {
+            return;
+        }
+        let free = SAVE_SHORT
+            .iter()
+            .filter_map(|text| text.parse::<Hotkey>().ok())
+            .find(|key| !key.is_same(&self.save_replay) && !key.is_same(&self.record));
+        self.save_short = free.expect("two hotkeys take no more than two of three");
     }
 }
 
@@ -171,8 +204,9 @@ impl Settings {
     fn parse(text: &str) -> Result<Self, String> {
         // Notepad may put a byte order mark in front.
         let text = text.trim_start_matches('\u{feff}');
-        let settings: Self = toml_edit::de::from_str(text)
+        let mut settings: Self = toml_edit::de::from_str(text)
             .map_err(|e| mistake(text, e.span().unwrap_or_default(), e.message()))?;
+        settings.hotkeys.find_short(text);
         settings.check()?;
         Ok(settings)
     }
@@ -188,8 +222,19 @@ impl Settings {
         if !folder.is_empty() && !Path::new(folder).is_absolute() {
             return Err("files.folder: нужен полный путь, например 'D:\\Клипы'".into());
         }
-        if self.hotkeys.save_replay == self.hotkeys.record {
+        if !(5..=300).contains(&self.replay.short_seconds) {
+            return Err("replay.short_seconds: нужно целое число от 5 до 300".into());
+        }
+        let Hotkeys {
+            save_replay,
+            save_short,
+            record,
+        } = &self.hotkeys;
+        if save_replay.is_same(record) || save_short.is_same(record) {
             return Err("hotkeys: у отката и записи одинаковые клавиши".into());
+        }
+        if save_replay.is_same(save_short) {
+            return Err("hotkeys: у обоих откатов одинаковые клавиши".into());
         }
         Ok(())
     }
@@ -309,6 +354,23 @@ mod tests {
         assert_eq!(error("[replay]\nminuts = 5"), "Строка 2: minuts = 5");
         assert_eq!(error("[replay\nminutes = 5"), "Строка 1: [replay");
         assert_eq!(error("[video]\n'ы' = 1"), "Строка 2: 'ы' = 1");
+    }
+
+    #[test]
+    fn the_short_replay_takes_a_key_that_is_free() {
+        let keys = |text: &str| Settings::parse(text).map(|settings| settings.hotkeys);
+        let short = |text: &str| keys(text).unwrap().save_short.to_string();
+        // Files from before there was a short replay.
+        assert_eq!(short("[hotkeys]\nrecord = \"Alt+F7\""), "Ctrl+Shift+F8");
+        assert_eq!(
+            short("[hotkeys]\nrecord = \"shift+ctrl+f8\""),
+            "Ctrl+Shift+F7"
+        );
+        let both = "[hotkeys]\nrecord = \"Ctrl+Shift+F8\"\nsave_replay = \"Ctrl+Shift+F7\"";
+        assert_eq!(short(both), "Ctrl+Shift+F11");
+        // Whoever has named it hears of the mistake.
+        assert!(keys("[hotkeys]\nsave_short = \"Shift+Ctrl+F10\"").is_err());
+        assert!(Settings::parse("[replay]\nshort_seconds = 1").is_err());
     }
 
     #[test]

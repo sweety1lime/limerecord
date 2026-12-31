@@ -44,17 +44,18 @@ const DEAF: Duration = Duration::from_secs(3);
 /// silence in the tracks would take gigabytes, and the picture has a hole there anyway.
 const SLEEP: i64 = SAMPLE_RATE as i64 * 60;
 
-/// Executable name of the game, such as `GTA5.exe`. It can change while a session runs; the sound
-/// follows within a second.
+/// Executable names of the games that run, such as `GTA5.exe`. They can change while a session
+/// runs; the sound follows within a second. Two games share the track: a sound that moved between
+/// tracks with the window in front would have a gap at every switch.
 #[derive(Debug, Clone, Default)]
-pub struct CurrentGame(Arc<Mutex<Option<String>>>);
+pub struct RunningGames(Arc<Mutex<Vec<String>>>);
 
-impl CurrentGame {
-    pub fn set(&self, name: Option<String>) {
-        *self.0.lock().expect("nothing panics while holding it") = name;
+impl RunningGames {
+    pub fn set(&self, names: Vec<String>) {
+        *self.0.lock().expect("nothing panics while holding it") = names;
     }
 
-    fn get(&self) -> Option<String> {
+    fn get(&self) -> Vec<String> {
         self.0
             .lock()
             .expect("nothing panics while holding it")
@@ -62,16 +63,16 @@ impl CurrentGame {
     }
 }
 
-impl From<Option<String>> for CurrentGame {
+impl From<Option<String>> for RunningGames {
     fn from(name: Option<String>) -> Self {
-        Self(Arc::new(Mutex::new(name)))
+        Self(Arc::new(Mutex::new(name.into_iter().collect())))
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
     /// While there is none, games go to the last track.
-    pub game: CurrentGame,
+    pub games: RunningGames,
     /// Executable names of voice chats.
     pub voice: Vec<String>,
     /// Executable names of programs that only pass on the sound of others, such as virtual mixers.
@@ -83,7 +84,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            game: CurrentGame::default(),
+            games: RunningGames::default(),
             voice: [
                 "Discord.exe",
                 "DiscordPTB.exe",
@@ -355,7 +356,7 @@ fn scan(config: &AudioConfig, stop: &AtomicBool, sender: &Sender<Event>, ready: 
         return;
     };
     let mut rules = Rules {
-        game: None,
+        games: Vec::new(),
         voice: config.voice.clone(),
         ignored: config.ignored.clone(),
     };
@@ -364,7 +365,7 @@ fn scan(config: &AudioConfig, stop: &AtomicBool, sender: &Sender<Event>, ready: 
     let mut failed: HashMap<Key, Instant> = HashMap::new();
     let mut ready = Some(ready);
     while !stop.load(Ordering::Relaxed) {
-        rules.game = config.game.get();
+        rules.games = config.games.get();
         // The audio service can be down or restart; try again on the next round.
         if watcher.is_none() {
             watcher = Watcher::new().ok();

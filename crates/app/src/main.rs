@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod controller;
+mod history;
 mod icon;
 mod reason;
 mod sound;

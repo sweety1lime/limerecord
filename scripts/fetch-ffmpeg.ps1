@@ -10,8 +10,8 @@ $ProgressPreference = "SilentlyContinue"
 
 # The build LimeRecord is tested with. Builds of single days are deleted after two weeks, those of
 # the last day of a month after two years.
-$tested = "autobuild-2026-12-22-12-44/ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1"
-$hash = "05E6A1318A8074F6E37CB4B83D0D45E09E4D21EE8156691C471DA3A4F5CB7743"
+$tested = "autobuild-2026-12-31-12-43/ffmpeg-n9.1-70-g8012bd6348-win64-lgpl-shared-9.1"
+$hash = "C673EE8C24B61FCBBD7DBA23E7F18A30DD4087F995C728B647AD2E4F2FAAB6BB"
 # Newer fixes for the same version. It is missing for up to an hour while it is being renewed.
 $latest = "latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1"
 

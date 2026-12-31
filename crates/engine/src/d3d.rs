@@ -20,11 +20,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-};
 use windows::core::Interface;
 
+use crate::window::PhysicalPixels;
 use crate::{Error, Result};
 
 /// A monitor attached to the desktop, together with the adapter that scans it out.
@@ -46,13 +44,8 @@ pub struct Display {
 
 /// Monitors attached to the desktop, in adapter order, measured in physical pixels.
 pub fn displays() -> Result<Vec<Display>> {
-    // A thread that is not DPI aware sees the desktop scaled down by the display scale, 1280x720
-    // for 1920x1080 at 150%. Capture works in physical pixels, so the sizes reported here do too.
-    let previous =
-        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let found = enumerate_displays();
-    unsafe { SetThreadDpiAwarenessContext(previous) };
-    found
+    let _pixels = PhysicalPixels::enter();
+    enumerate_displays()
 }
 
 /// The monitor with this number, counted from 1 in the order of [`displays`], or for 0 the main one.

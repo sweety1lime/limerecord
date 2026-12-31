@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -17,9 +17,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WINDOWPLACEMENT, WS_CAPTION, WS_EX_TOOLWINDOW,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WINDOWPLACEMENT, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::{BOOL, HSTRING, Owned, PWSTR};
 
@@ -78,6 +79,27 @@ const NOT_GAMES: &[&str] = &[
     "Taskmgr.exe",
 ];
 
+/// What the names of programs contain that come with a game and are none. They lie in its folder,
+/// next to its files, so only the name tells.
+const NOT_GAME_NAMES: &[&str] = &[
+    "launcher",
+    "patcher",
+    "updater",
+    "installer",
+    "setup",
+    "crashhandler",
+    "crashreport",
+];
+
+/// Programs that games run in. Their own name would tell nobody which folder to look in.
+const HOSTS: &[(&str, &str)] = &[
+    // The one game that people play in Java.
+    ("java.exe", "Minecraft"),
+    ("javaw.exe", "Minecraft"),
+    // Android games.
+    ("crosvm.exe", "Google Play Игры"),
+];
+
 /// Folders of game stores. What runs from them is a game even in a window; the folder below is
 /// named after the game.
 const STORES: &[&str] = &[
@@ -118,50 +140,98 @@ const UNREAL: &str = "-shipping.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
-    pid: u32,
+    pub pid: u32,
     /// Executable name, by which the engine knows it.
     pub exe: String,
     /// For people and folders.
     pub title: String,
 }
 
-/// Remembers the game while other windows are in front of it, until it exits.
-#[derive(Default)]
-pub struct Detector {
-    current: Option<Game>,
+struct Known {
+    game: Game,
     /// Whether it counts as a game because the settings say so.
     named: bool,
+    window: HWND,
+}
+
+/// Remembers the games that run, while other windows are in front of them too.
+#[derive(Default)]
+pub struct Detector {
+    /// The one that was in front last comes last.
+    running: Vec<Known>,
     in_front: bool,
 }
 
 impl Detector {
     /// Looks at the window in front.
-    pub fn update(&mut self, rules: &Games) -> Option<&Game> {
-        let front = foreground();
-        if let Some((window, pid, path)) = &front
-            && self.current.as_ref().is_none_or(|game| game.pid != *pid)
-            && is_game(path, fills_monitor(*window), rules)
-        {
-            let exe = file_name(path);
-            self.named = contains(&rules.include, &exe);
-            self.current = Some(Game {
-                pid: *pid,
-                exe,
-                title: title(path),
-            });
+    pub fn update(&mut self, rules: &Games) {
+        self.running.retain(|known| {
+            is_running(known.game.pid) && still_counts(&known.game.exe, known.named, rules)
+        });
+        self.in_front = false;
+        let Some((window, pid, path)) = foreground() else {
+            return;
+        };
+        let known = self.running.iter().position(|known| known.game.pid == pid);
+        let mut front = match known {
+            Some(index) => self.running.remove(index),
+            None if is_game(&path, fills_monitor(window), rules) => {
+                let exe = file_name(&path);
+                Known {
+                    named: contains(&rules.include, &exe),
+                    game: Game {
+                        pid,
+                        exe,
+                        title: title(&path),
+                    },
+                    window,
+                }
+            }
+            None => return,
+        };
+        // Games open small windows of their own, for a question or a crash report.
+        if window_area(window) >= window_area(front.window) {
+            front.window = window;
         }
-        let named = self.named;
-        self.current
-            .take_if(|game| !is_running(game.pid) || !still_counts(&game.exe, named, rules));
-        let pid = front.map(|(_, pid, _)| pid);
-        self.in_front = pid.is_some() && pid == self.current.as_ref().map(|game| game.pid);
-        self.current.as_ref()
+        self.running.push(front);
+        self.in_front = true;
     }
 
-    /// Whether the window in front was that of the game at the last update.
+    /// The game that was in front last.
+    pub fn current(&self) -> Option<&Game> {
+        self.running.last().map(|known| &known.game)
+    }
+
+    /// All that run, the current one last.
+    pub fn running(&self) -> impl Iterator<Item = &Game> {
+        self.running.iter().map(|known| &known.game)
+    }
+
+    /// The window of the current game, unless another one lies over it. What is there then is the
+    /// other program.
+    pub fn window(&self) -> Option<HWND> {
+        let known = self.running.last()?;
+        (self.in_front || is_uncovered(known.window)).then_some(known.window)
+    }
+
+    /// Whether the window in front was that of a game at the last update.
     pub fn is_in_front(&self) -> bool {
         self.in_front
     }
+}
+
+/// How large a window is, in pixels. One that is gone or not to be seen has no size.
+fn window_area(window: HWND) -> i64 {
+    let mut area = RECT::default();
+    unsafe {
+        if !IsWindowVisible(window).as_bool()
+            || IsIconic(window).as_bool()
+            || GetWindowRect(window, &mut area).is_err()
+        {
+            return 0;
+        }
+    }
+    (area.right - area.left) as i64 * (area.bottom - area.top) as i64
 }
 
 /// A running program, to choose from what counts as a game.
@@ -229,6 +299,21 @@ fn is_listed(window: HWND) -> bool {
     }
 }
 
+/// Whether the middle of a window is to be seen.
+fn is_uncovered(window: HWND) -> bool {
+    let mut area = RECT::default();
+    unsafe {
+        if IsIconic(window).as_bool() || GetWindowRect(window, &mut area).is_err() {
+            return false;
+        }
+        let middle = POINT {
+            x: area.left + (area.right - area.left) / 2,
+            y: area.top + (area.bottom - area.top) / 2,
+        };
+        GetAncestor(WindowFromPoint(middle), GA_ROOT) == window
+    }
+}
+
 fn contains(names: &[String], exe: &str) -> bool {
     names.iter().any(|name| name.eq_ignore_ascii_case(exe))
 }
@@ -246,12 +331,15 @@ fn is_game(path: &Path, fullscreen: bool, rules: &Games) -> bool {
     if contains(&rules.include, &exe) {
         return true;
     }
-    if NOT_GAMES.iter().any(|name| name.eq_ignore_ascii_case(&exe)) {
+    let lower = exe.to_ascii_lowercase();
+    if NOT_GAMES.iter().any(|name| name.eq_ignore_ascii_case(&exe))
+        || NOT_GAME_NAMES.iter().any(|part| lower.contains(part))
+    {
         return false;
     }
     fullscreen
         || store_folder(path).is_some()
-        || exe.to_ascii_lowercase().ends_with(UNREAL)
+        || lower.ends_with(UNREAL)
         || GAME_FILES
             .iter()
             .any(|name| path.with_file_name(name).is_file())
@@ -273,18 +361,52 @@ fn store_folder(path: &Path) -> Option<String> {
 }
 
 fn title(path: &Path) -> String {
-    // The one game that people play in Java.
-    if ["java.exe", "javaw.exe"].contains(&&*file_name(path).to_ascii_lowercase()) {
-        return "Minecraft".into();
+    let exe = file_name(path);
+    if let Some((_, title)) = HOSTS
+        .iter()
+        .find(|(host, _)| host.eq_ignore_ascii_case(&exe))
+    {
+        return (*title).into();
     }
     store_folder(path)
         .or_else(|| product_name(path))
         .unwrap_or_else(|| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            readable(&name)
         })
+}
+
+/// Makes a name out of that of a file: `BlackDesert64` is Black Desert.
+fn readable(file: &str) -> String {
+    const ENDS: [&str; 6] = [
+        "-win64-shipping",
+        "-win32-shipping",
+        "win64",
+        "x64",
+        "64",
+        "32",
+    ];
+    let lower = file.to_ascii_lowercase();
+    let end = ENDS.iter().find(|end| lower.ends_with(**end));
+    let name = file[..file.len() - end.map_or(0, |end| end.len())].trim_end_matches(['-', '_']);
+    // In `Battle1964` these digits belong to the name.
+    if name.is_empty() || name.ends_with(|last: char| last.is_ascii_digit()) {
+        return file.into();
+    }
+    let mut words = String::new();
+    // Letters since the last space. The single one of `iRacing` is no word.
+    let mut run = 0;
+    let mut before = ' ';
+    for letter in name.chars() {
+        if letter.is_uppercase() && before.is_lowercase() && run > 2 {
+            words.push(' ');
+            run = 0;
+        }
+        words.push(letter);
+        run += 1;
+        before = letter;
+    }
+    words
 }
 
 fn file_name(path: &Path) -> String {
@@ -495,6 +617,8 @@ mod tests {
         let unreal = Path::new(r"D:\Games\Satisfactory\FactoryGame-Win64-Shipping.exe");
         assert!(is_game(unreal, false, &none));
         assert_eq!(title(Path::new(r"C:\jre\bin\javaw.exe")), "Minecraft");
+        let android = r"C:\Program Files\Google\Play Games\current\emulator\crosvm.exe";
+        assert_eq!(title(Path::new(android)), "Google Play Игры");
     }
 
     #[test]
@@ -517,10 +641,35 @@ mod tests {
             assert!(!is_game(Path::new(path), true, &none), "{path}");
         }
         for path in [
+            r"D:\Games\BlackDesert\BlackDesertPatcher32.pae",
+            r"D:\steamapps\common\Some Game\GameLauncher.exe",
+            r"D:\steamapps\common\Some Game\UnityCrashHandler64.exe",
+        ] {
+            assert!(!is_game(Path::new(path), true, &none), "{path}");
+        }
+        let named = rules(&["GameLauncher.exe"], &[]);
+        assert!(is_game(Path::new(r"D:\x\GameLauncher.exe"), false, &named));
+        for path in [
             r"C:\Program Files (x86)\Epic Games\Launcher\Portal\X.exe",
             r"D:\steamapps\common\wallpaper_engine\bin\ui32.exe",
         ] {
             assert!(!is_game(Path::new(path), false, &none), "{path}");
+        }
+    }
+
+    #[test]
+    fn file_names_become_readable() {
+        for (file, name) in [
+            ("BlackDesert64", "Black Desert"),
+            ("FactoryGame-Win64-Shipping", "Factory Game"),
+            ("game_x64", "game"),
+            ("Battle1964", "Battle1964"),
+            ("Hades2", "Hades2"),
+            ("iRacing", "iRacing"),
+            ("Игра64", "Игра"),
+            ("64", "64"),
+        ] {
+            assert_eq!(readable(file), name);
         }
     }
 

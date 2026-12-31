@@ -18,6 +18,8 @@ use limerecord_engine::encode::{EncoderChoice, set_ffmpeg_log_level};
 use limerecord_engine::output::SavedFile;
 use limerecord_engine::recorder::{Recorder, RecorderConfig, Session};
 use limerecord_engine::usage::{Usage, UsageMonitor};
+use limerecord_engine::window::Followed;
+use windows::Win32::Foundation::HWND;
 
 const USAGE: &str = "\
 Records a monitor with a hardware encoder and reports the load it caused.
@@ -28,6 +30,7 @@ Usage: record_screen [options]
   --seconds S      how long to record (default 10)
   --fps N          frame rate (default 60)
   --display N      monitor number from --list (default 0)
+  --window HANDLE  number of a window to record instead of the monitor it is on
   --encoder NAME   FFmpeg encoder: hevc_nvenc, h264_amf... (default: by graphics card)
   --opt KEY=VALUE  encoder option, repeat for several; replaces the built-in ones,
                    takes --encoder
@@ -43,6 +46,7 @@ struct Options {
     seconds: f64,
     fps: u32,
     display: usize,
+    window: Followed,
     encoder: Option<String>,
     encoder_options: Vec<(String, String)>,
     audio: Option<AudioConfig>,
@@ -57,6 +61,7 @@ impl Options {
             seconds: 10.0,
             fps: 60,
             display: 0,
+            window: Followed::default(),
             encoder: None,
             encoder_options: Vec::new(),
             audio: None,
@@ -71,6 +76,10 @@ impl Options {
             match arg.as_str() {
                 "--seconds" => options.seconds = value()?.parse()?,
                 "--fps" => options.fps = value()?.parse()?,
+                "--window" => {
+                    let handle: isize = value()?.parse()?;
+                    options.window.set(Some(HWND(handle as *mut _)));
+                }
                 "--display" => options.display = value()?.parse()?,
                 "--encoder" => options.encoder = Some(value()?),
                 "--opt" => {
@@ -100,7 +109,7 @@ impl Options {
             bail!("--opt needs --encoder: every encoder has options of its own");
         }
         options.audio = sound.then(|| AudioConfig {
-            game: game.into(),
+            games: game.into(),
             microphone,
             ..Default::default()
         });
@@ -145,6 +154,7 @@ fn main() -> Result<()> {
     };
     let recorder = Recorder::start(RecorderConfig {
         display: display.clone(),
+        window: options.window.clone(),
         fps: options.fps,
         encoder: options.encoder(),
         audio: options.audio.clone(),

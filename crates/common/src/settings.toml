@@ -5,11 +5,15 @@
 enabled = true
 # Длина отката, до 20 минут. До двух минут хранится в памяти, дольше на диске.
 minutes = 5
+# Длина короткого отката в секундах, от 5 до 300. У него своя клавиша.
+short_seconds = 30
 
 [video]
 fps = 60
 # 0: главный монитор, 1: первый в списке Windows, 2: второй и так далее.
 monitor = 0
+# Когда игра идёт в окне, записывать только его, а не весь экран.
+game_window = true
 # Пусто: кодировщик подбирается по видеокарте. Иначе имя из FFmpeg: hevc_nvenc, h264_nvenc...
 encoder = ""
 
@@ -36,6 +40,8 @@ format = "mp4"
 
 [hotkeys]
 save_replay = "Ctrl+Shift+F10"
+# Короткий откат.
+save_short = "Ctrl+Shift+F8"
 record = "Ctrl+Shift+F9"
 
 [games]

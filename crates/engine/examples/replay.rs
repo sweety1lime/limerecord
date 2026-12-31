@@ -19,6 +19,7 @@ use limerecord_engine::output::Saving;
 use limerecord_engine::recorder::{Recorder, RecorderConfig};
 use limerecord_engine::replay::{IN_MEMORY, ReplayConfig};
 use limerecord_engine::usage::UsageMonitor;
+use limerecord_engine::window::Followed;
 
 const USAGE: &str = "\
 Keeps the last minutes of a monitor and saves them on demand.
@@ -69,6 +70,7 @@ fn main() -> Result<()> {
     fs::create_dir_all(&out)?;
     let length = Duration::from_secs_f64(minutes * 60.0);
     let recorder = Recorder::start(RecorderConfig {
+        window: Followed::default(),
         display: displays()?
             .into_iter()
             .nth(display)
@@ -76,7 +78,7 @@ fn main() -> Result<()> {
         fps: 60,
         encoder: None,
         audio: Some(AudioConfig {
-            game: game.into(),
+            games: game.into(),
             ..Default::default()
         }),
         replay: Some(ReplayConfig {

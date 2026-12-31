@@ -141,6 +141,7 @@ function build(root, page, reload) {
   const minutes = [0.5, 1, 2, 3, 5, 10, 15, 20].map((value) => [value, value.toLocaleString("ru")]);
   const length = buttons(minutes, now.replay.minutes, (value) => { now.replay.minutes = value; measure(value); });
   length.classList.add("digits");
+  const seconds = [15, 30, 60, 90, 120].map((value) => [value, String(value)]);
   const rates = [30, 60, 120, 144].map((value) => [value, String(value)]);
   const screens = [[0, "Главный"], ...monitors.map((text, index) => [index + 1, `${index + 1}: ${text}`])];
   const section = (name, ...fields) => el("section", {}, el("h2", { textContent: name }), el("div", { className: "fields" }, fields));
@@ -151,14 +152,18 @@ function build(root, page, reload) {
       page.error && problem(page.error.trim()),
       section("Откат",
         check("Держать откат наготове", "Последние минуты можно сохранить в любой момент.", now.replay.enabled, (on) => (now.replay.enabled = on)),
-        group("Длина, минут", room, length)),
-      section("Клавиши", el("div", { className: "side-by-side" }, hotkey("Сохранить откат", "save_replay"), hotkey("Начать и остановить запись", "record"))),
+        group("Длина, минут", room, length),
+        group("Короткий откат, секунд", small("У него своя клавиша. Целый откат после него тоже можно сохранить."),
+          buttons(seconds, now.replay.short_seconds, (value) => (now.replay.short_seconds = value)))),
+      section("Клавиши", el("div", { className: "side-by-side" },
+        hotkey("Сохранить откат", "save_replay"), hotkey("Сохранить короткий откат", "save_short"), hotkey("Начать и остановить запись", "record"))),
       section("Куда сохранять",
         group("Папка для откатов и записей", small("Внутри у каждой игры своя папка. Клипы из прежней папки остаются в ней."), el("div", { className: "pair" }, folder, pick)),
         group("Тип файла", small("MP4 открывается везде. Оборванная запись уцелеет и в MP4, и в MKV."),
           buttons([["mp4", "MP4"], ["mkv", "MKV"]], now.files.format, (value) => (now.files.format = value)))),
       section("Видео",
         group("Кадров в секунду", null, buttons(rates, now.video.fps, (value) => (now.video.fps = value))),
+        check("Записывать только окно игры", "Для игр, которые идут в окне. Игра на весь экран пишется как обычно.", now.video.game_window, (on) => (now.video.game_window = on)),
         el("div", { className: "side-by-side" },
           field("Монитор", null, list(screens, now.video.monitor, (value) => (now.video.monitor = value))),
           field("Формат видео", "HEVC и AV1 при том же размере чётче, H.264 играет везде.", list([["", "Подобрать по видеокарте"], ...encoders], now.video.encoder, (value) => (now.video.encoder = value))))),

@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
@@ -14,6 +14,7 @@ use windows::core::Interface;
 
 use crate::d3d::{Display, displays};
 use crate::pointer::{Pointer, PointerShape};
+use crate::window::PhysicalPixels;
 use crate::{Error, Result};
 
 /// How often to try again while the desktop is out of reach. A mode switch is over in a moment.
@@ -34,6 +35,8 @@ pub struct Duplication {
     refused: u32,
     retry_at: Instant,
     pointer: Pointer,
+    /// Where the corner of the monitor lies on the desktop.
+    corner: (i32, i32),
     /// Size of the monitor, which a game can change.
     pub width: u32,
     pub height: u32,
@@ -53,6 +56,7 @@ pub enum Frame<'a> {
 pub struct DesktopImage<'a> {
     duplication: &'a IDXGIOutputDuplication,
     texture: ID3D11Texture2D,
+    screen: RECT,
     pointer: &'a Pointer,
 }
 
@@ -60,6 +64,11 @@ impl DesktopImage<'_> {
     /// Its size follows the monitor's, which can change from one image to the next.
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    /// Which part of the desktop it shows.
+    pub fn screen(&self) -> RECT {
+        self.screen
     }
 
     /// The mouse pointer, which is not part of the texture.
@@ -86,6 +95,7 @@ impl Duplication {
             refused: 0,
             retry_at: Instant::now(),
             pointer: Pointer::default(),
+            corner: corner(&display.output)?,
             width: display.width,
             height: display.height,
         };
@@ -101,9 +111,21 @@ impl Duplication {
         let active = unsafe { self.output.DuplicateOutput(&self.device)? };
         let mode = unsafe { active.GetDesc() }.ModeDesc;
         (self.width, self.height) = (mode.Width, mode.Height);
+        self.corner = corner(&self.output)?;
         self.active = Some(active);
         self.has_image = false;
         Ok(())
+    }
+
+    /// Which part of the desktop the monitor shows.
+    pub fn screen(&self) -> RECT {
+        let (left, top) = self.corner;
+        RECT {
+            left,
+            top,
+            right: left + self.width as i32,
+            bottom: top + self.height as i32,
+        }
     }
 
     /// Takes the desktop image if it changed since the previous call. Never waits: the caller
@@ -133,6 +155,7 @@ impl Duplication {
             }
         }
 
+        let screen = self.screen();
         let active = self.active.as_ref().expect("acquired from it above");
         let pointer_changed = update_pointer(&mut self.pointer, active, &info);
         self.has_image |= info.LastPresentTime != 0;
@@ -147,6 +170,7 @@ impl Duplication {
         Ok(Frame::New(DesktopImage {
             duplication: active,
             texture,
+            screen,
             pointer: &self.pointer,
         }))
     }
@@ -176,6 +200,13 @@ impl Duplication {
         self.retry_at = Instant::now() + wait;
         Ok(false)
     }
+}
+
+/// Where the corner of a monitor lies on the desktop.
+fn corner(output: &IDXGIOutput1) -> windows::core::Result<(i32, i32)> {
+    let _pixels = PhysicalPixels::enter();
+    let area = unsafe { output.GetDesc()? }.DesktopCoordinates;
+    Ok((area.left, area.top))
 }
 
 /// Brings `pointer` up to date and tells whether the picture changed because of it.

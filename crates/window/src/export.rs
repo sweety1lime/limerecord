@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
 
-use crate::clips::{EXPORTS, info};
+use limerecord_common::room::{EXPORTS, PURPOSES};
+
+use crate::clips::info;
 use crate::ffmpeg::{self, Info};
 use crate::{App, Result, background, is_hidden, shell};
 
@@ -24,8 +26,10 @@ pub enum Target {
     Discord,
     /// Up to 2 GB.
     Telegram,
-    /// For YouTube and the like, which compress by themselves: the video as it was recorded.
+    /// For YouTube, which compresses by itself: the video as it was recorded.
     Full,
+    /// For TikTok and YouTube Shorts: upright, with only a part of the picture.
+    Vertical,
 }
 
 impl Target {
@@ -33,15 +37,16 @@ impl Target {
         match self {
             Target::Discord => Some(20_000_000),
             Target::Telegram => Some(2_000_000_000),
-            Target::Full => None,
+            Target::Full | Target::Vertical => None,
         }
     }
 
     fn suffix(self) -> &'static str {
         match self {
-            Target::Discord => "Discord",
-            Target::Telegram => "Telegram",
-            Target::Full => "полное качество",
+            Target::Discord => PURPOSES[0],
+            Target::Telegram => PURPOSES[1],
+            Target::Full => PURPOSES[2],
+            Target::Vertical => PURPOSES[3],
         }
     }
 }
@@ -56,6 +61,8 @@ pub struct Order {
     /// Loudness of each lane; 1 leaves it as it is.
     volumes: Vec<f64>,
     target: Target,
+    /// Where the part for an upright video lies, from 0 at the left edge to 1 at the right one.
+    across: f64,
 }
 
 /// How an order will be carried out, for the page to tell in advance.
@@ -68,11 +75,15 @@ pub struct Plan {
     sound: u64,
 }
 
+const CANCELLED: &str = "Отменено.";
+
 /// Bits that a pixel needs to look clean in motion.
 const CLEAN: f64 = 0.11;
 /// Below this the picture falls apart, and a smaller one looks better.
 const ENOUGH: f64 = 0.045;
 const HEIGHTS: [u32; 4] = [1080, 720, 480, 360];
+/// The size of upright videos, the same for all places that show them.
+const UPRIGHT: (u32, u32) = (1080, 1920);
 /// Less than this is no longer worth watching.
 const LEAST: f64 = 300_000.0;
 
@@ -80,6 +91,18 @@ fn plan(info: &Info, order: &Order) -> Result<Plan> {
     let length = order.to - order.from;
     if length < 0.1 {
         return Err("Выбранный кусок слишком короткий.".into());
+    }
+    let pixels = |height: u32, shape: f64, fps: f64| height as f64 * height as f64 * shape * fps;
+    if order.target == Target::Vertical {
+        let (width, height) = UPRIGHT;
+        let fps = info.fps.min(60.0);
+        let shape = f64::from(width) / f64::from(height);
+        return Ok(Plan {
+            height,
+            fps,
+            video: Some((pixels(height, shape, fps) * CLEAN) as u64),
+            sound: 192_000,
+        });
     }
     let Some(limit) = order.target.limit() else {
         return Ok(Plan {
@@ -99,7 +122,7 @@ fn plan(info: &Info, order: &Order) -> Result<Plan> {
         return Err(format!("длиннее {} минут", longest as u64 / 60));
     }
     let shape = info.width as f64 / info.height as f64;
-    let pixels = |height: u32, fps: f64| height as f64 * height as f64 * shape * fps;
+    let pixels = |height, fps| pixels(height, shape, fps);
     let full = info.fps.min(60.0);
     let slow = info.fps.min(30.0);
     let tallest = info.height.min(HEIGHTS[0]);
@@ -117,6 +140,20 @@ fn plan(info: &Info, order: &Order) -> Result<Plan> {
         video: Some(room.min(pixels(height, fps) * CLEAN) as u64),
         sound,
     })
+}
+
+/// The part of the picture that an upright video shows: width, height, left and top. All of them
+/// even, as the colours of a video need it.
+fn part(info: &Info, across: f64) -> [u32; 4] {
+    let (width, height) = UPRIGHT;
+    let even = |size: f64| (size / 2.0).round() as u32 * 2;
+    let [w, h] = [info.width & !1, info.height & !1];
+    let wide = even(f64::from(h * width) / f64::from(height)).min(w);
+    let high = even(f64::from(wide * height) / f64::from(width)).min(h);
+    // Rounding the width must not cost lines.
+    let high = if wide < w { h } else { high };
+    let left = even(f64::from(w - wide) * across.clamp(0.0, 1.0)).min(w - wide);
+    [wide, high, left, (h - high) / 4 * 2]
 }
 
 /// Mixes the lanes as loud as asked. `None` if nothing is to be heard.
@@ -195,6 +232,11 @@ pub async fn export_run(
     })
     .await;
     *app.export.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Err(e) = &result
+        && e != CANCELLED
+    {
+        app.paths.log(&format!("export failed: {e}"));
+    }
     result
 }
 
@@ -312,7 +354,14 @@ fn encode(
         ffmpeg.args(["-b:v", &video.to_string()]);
         ffmpeg.args(["-maxrate", &(video * 3 / 2).to_string()]);
         ffmpeg.args(["-bufsize", &(video * 2).to_string()]);
-        ffmpeg.args(["-vf", &format!("scale=-2:{},format=nv12", plan.height)]);
+        let filter = if order.target == Target::Vertical {
+            let [w, h, x, y] = part(info, order.across);
+            let (width, height) = UPRIGHT;
+            format!("crop={w}:{h}:{x}:{y},scale={width}:{height}:flags=lanczos,setsar=1")
+        } else {
+            format!("scale=-2:{}", plan.height)
+        };
+        ffmpeg.args(["-vf", &format!("{filter},format=nv12")]);
         ffmpeg.args(["-fpsmax", &format!("{:.3}", plan.fps), "-g", "120"]);
     } else {
         ffmpeg.arg("copy");
@@ -348,7 +397,7 @@ fn encode(
         .wait();
     let errors = errors.join().unwrap_or_default();
     if job.cancelled.load(Ordering::Relaxed) {
-        Err("Отменено.".into())
+        Err(CANCELLED.into())
     } else if status.is_ok_and(|status| status.success()) {
         Ok(())
     } else {
@@ -383,6 +432,7 @@ mod tests {
             to: 5.0 + length,
             volumes: vec![1.0; 4],
             target,
+            across: 0.5,
         };
         plan(&clip(), &order)
     }
@@ -415,6 +465,66 @@ mod tests {
     fn full_quality_leaves_the_video_alone() {
         assert_eq!(planned(30.0, Target::Full).unwrap().video, None);
         assert!(planned(0.0, Target::Full).is_err());
+    }
+
+    #[test]
+    fn an_upright_video_shows_a_part_of_the_picture() {
+        let part = |width, height, across| {
+            let info = Info {
+                width,
+                height,
+                ..clip()
+            };
+            super::part(&info, across)
+        };
+        assert_eq!(part(1920, 1080, 0.0), [608, 1080, 0, 0]);
+        assert_eq!(part(1920, 1080, 0.5), [608, 1080, 656, 0]);
+        assert_eq!(part(1920, 1080, 1.0), [608, 1080, 1312, 0]);
+        assert_eq!(part(1920, 1080, 7.0), [608, 1080, 1312, 0]);
+        assert_eq!(part(1366, 768, 1.0), [432, 768, 934, 0]);
+        // A window that is narrower than the video.
+        assert_eq!(part(540, 1200, 0.3), [540, 960, 0, 120]);
+
+        let plan = planned(30.0, Target::Vertical).unwrap();
+        assert_eq!((plan.height, plan.fps), (1920, 60.0));
+        assert_eq!(plan.video, Some(13_685_760));
+    }
+
+    #[test]
+    fn an_upright_video_is_made_from_the_chosen_side() {
+        let folder = std::env::temp_dir().join(format!("limerecord-tall-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("a.mp4");
+        // Red on the left, blue on the right.
+        let halves = "color=red:s=320x360:r=30:d=1[a];color=blue:s=320x360:r=30:d=1[b];\
+                      [a][b]hstack";
+        let mut ffmpeg = ffmpeg::command("ffmpeg.exe").unwrap();
+        ffmpeg.args(["-y", "-f", "lavfi", "-i", halves, "-c:v", "libopenh264"]);
+        ffmpeg::output(ffmpeg.arg(&clip)).unwrap();
+        let info = ffmpeg::probe(&clip).unwrap();
+        for (across, side) in [(0.0, 0), (1.0, 2)] {
+            let order = Order {
+                path: String::new(),
+                from: 0.0,
+                to: 1.0,
+                volumes: Vec::new(),
+                target: Target::Vertical,
+                across,
+            };
+            let job = Job {
+                cancelled: Arc::default(),
+                program: Arc::default(),
+            };
+            let made = export(&info, &clip, &folder, &order, &job, &|_| {}).unwrap();
+            let size = ffmpeg::probe(&made).unwrap();
+            assert_eq!((size.width, size.height), UPRIGHT);
+            let mut ffmpeg = ffmpeg::command("ffmpeg.exe").unwrap();
+            ffmpeg.arg("-i").arg(&made).args(["-frames:v", "1"]);
+            ffmpeg.args(["-vf", "scale=1:1:flags=area", "-pix_fmt", "rgb24"]);
+            let colour = ffmpeg::output(ffmpeg.args(["-f", "rawvideo", "-"])).unwrap();
+            assert!(colour[side] > 200 && colour[2 - side] < 50, "{colour:?}");
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

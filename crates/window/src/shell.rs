@@ -1,6 +1,5 @@
 //! What the window needs from Windows itself.
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{ptr, slice};
@@ -14,16 +13,18 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::{
-    DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, ILCreateFromPathW,
-    ILFree, IShellItem, SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+    DROPFILES, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    ILCreateFromPathW, ILFree, IShellItem, SHCreateItemFromParsingName, SHOpenFolderAndSelectItems,
+    SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetWindowPos,
 };
 use windows::core::{Error, HSTRING, PCWSTR, w};
+
+use limerecord_common::is_hidden;
+use limerecord_common::room::list;
 
 use crate::Result;
 
@@ -43,27 +44,6 @@ pub fn message(problem: &str) {
 pub fn show_out_of_sight(window: isize) {
     let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
     let _ = unsafe { SetWindowPos(HWND(window as *mut _), None, -20_000, 0, 0, 0, flags) };
-}
-
-/// A list of one path as the shell takes it, ended by two NULs.
-fn list(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0, 0]).collect()
-}
-
-/// Moves a file to the recycle bin.
-pub fn recycle(path: &Path) -> Result<()> {
-    let from = list(path);
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-        ..Default::default()
-    };
-    let code = unsafe { SHFileOperationW(&mut operation) };
-    if code != 0 || operation.fAnyOperationsAborted.as_bool() {
-        return Err("Файл не удалился. Возможно, он открыт в другой программе.".into());
-    }
-    Ok(())
 }
 
 /// Puts a file on the clipboard, as copying it in Explorer does.
@@ -125,6 +105,9 @@ fn run(what: &HSTRING, argument: PCWSTR) -> Result<()> {
 
 /// Shows a file in its folder.
 pub fn reveal(path: &Path) -> Result<()> {
+    if is_hidden() {
+        return Ok(());
+    }
     // Threads of the runtime may have been set up for COM already; either way it is ready.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let path = path.canonicalize().map_err(|e| e.to_string())?;

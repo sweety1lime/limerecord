@@ -3,11 +3,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use limerecord_common::game::{Detector, Game, folder_name};
 use limerecord_common::paths::{self, Paths};
+use limerecord_common::room;
 use limerecord_common::settings::{Audio, Settings, Video};
 use limerecord_engine::audio::tracks::{AudioConfig, RunningGames};
 use limerecord_engine::d3d::{display, displays, graphics_cards};
@@ -369,6 +372,7 @@ impl<E: Fn(Event)> Controller<E> {
             Ok(settings) => {
                 self.settings = settings;
                 self.windowless = false;
+                self.make_room();
                 self.forget_failures();
                 (self.events)(Event::Settings(Box::new(self.settings.clone())));
             }
@@ -700,6 +704,7 @@ impl<E: Fn(Event)> Controller<E> {
             saved.path.display(),
             saved.length.as_secs_f64()
         ));
+        self.make_room();
         let Some(e) = saved.cut else {
             return self.signal(Signal::Saved);
         };
@@ -720,6 +725,16 @@ impl<E: Fn(Event)> Controller<E> {
                 self.warn("Запись остановилась", text);
             }
         }
+    }
+
+    /// Old clips go when there are too many. A long list on a slow disk must not hold up anything.
+    fn make_room(&self) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let (paths, settings) = (self.paths.clone(), self.settings.clone());
+        thread::spawn(move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            room::tidy(&paths, &settings);
+        });
     }
 
     fn forget_failures(&mut self) {

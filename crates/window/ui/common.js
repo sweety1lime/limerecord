@@ -69,6 +69,12 @@ export function clipCount(number) {
   return `${number} ${word}`;
 }
 
+/** "21 файл" */
+export function fileCount(number) {
+  const word = { one: "файл", few: "файла", many: "файлов" }[new Intl.PluralRules("ru").select(number)];
+  return `${number} ${word}`;
+}
+
 /** An evening does not end at midnight but at six in the morning. */
 const NIGHT = 6 * 36e5;
 const midnight = (time) => new Date(time).setHours(0, 0, 0, 0);

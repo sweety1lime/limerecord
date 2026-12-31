@@ -65,6 +65,8 @@ pub struct Audio {
 pub struct Files {
     pub folder: String,
     pub format: Format,
+    /// Gigabytes for the clips that nobody has marked or named. 0: no limit.
+    pub limit_gb: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -159,6 +161,7 @@ impl Default for Files {
         Self {
             folder: String::new(),
             format: Format::Mp4,
+            limit_gb: 0,
         }
     }
 }
@@ -342,7 +345,7 @@ fn mistake(text: &str, place: Range<usize>, message: &str) -> String {
 
 /// Puts a new file in the place of the old one. Written over it, a full disk or a power cut would
 /// leave nothing of either.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, text: &str) -> io::Result<()> {
     let new = path.with_extension("new");
     let written = File::create(&new)
         .and_then(|mut file| {

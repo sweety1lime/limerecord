@@ -4,7 +4,7 @@
 import { $, attempt, Channel, clock, colours, el, facts, info, invoke, key, note, percent, picture, size, stripes, title } from "./common.js";
 import { loudPlaces, piece } from "./loud.js";
 import { Player } from "./player.js";
-import { readSettings } from "./recorder.js";
+import { follow, readSettings } from "./recorder.js";
 
 const COLUMNS = 4000;
 /** The tape: colours above, one wave under them, and the frame round the piece, in pixels. */
@@ -30,8 +30,13 @@ const VOICES = ["Голосовой чат", "Микрофон", "Игра"];
 const TARGETS = [
   ["discord", "Discord", "Файл до 20 МБ, предел без подписки. Клавиша 1"],
   ["telegram", "Telegram", "Играет на любом телефоне. Клавиша 2"],
-  ["full", "YouTube, TikTok", "Видео остаётся как в записи и может начаться до 2 секунд раньше. Клавиша 3"],
+  ["full", "YouTube", "Видео остаётся как в записи и может начаться до 2 секунд раньше. Клавиша 3"],
+  ["vertical", "TikTok, Shorts", "Вертикальное видео. Сначала покажи, что в него войдёт. Клавиша 4"],
 ];
+/** Where files are uploaded, not pasted. */
+const SITES = ["full", "vertical"];
+/** The shape of an upright video. */
+const UPRIGHT = 9 / 16;
 
 /** What was chosen in the clips looked at since the window has opened. */
 const remembered = new Map();
@@ -50,10 +55,11 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
   const words = el("p", { textContent: "Открываю клип" });
   const screen = el("div", { className: "screen" }, words);
   const volumes = el("div", { className: "volumes", role: "group", "aria-label": "Звук клипа" });
+  const protect = el("button", { className: "plain", hidden: true, onclick: () => attempt(mark) });
   const side = el("aside", {},
     el("h1", { textContent: name, title: name }), el("p", { className: "quiet", textContent: facts(clip) }),
     el("button", { className: "plain", textContent: "Показать в папке", onclick: () => attempt(() => invoke("clip_reveal", { path: clip.path })) }),
-    el("button", { className: "plain", textContent: "Удалить", onclick: remove }),
+    el("div", { className: "pair" }, el("button", { className: "plain", textContent: "Удалить", onclick: remove }), protect),
     volumes);
   const watching = el("div", { className: "watching" });
   const plate = el("div", { className: "plate", "aria-live": "polite", hidden: true });
@@ -127,8 +133,24 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     removed(clip);
   }
 
+  /** Old clips go when there are too many of them. This one may stay. */
+  async function mark() {
+    await invoke("clip_mark", { path: clip.path, keep: !clip.kept });
+    clip.kept = !clip.kept;
+    tellKept();
+    note(clip.kept ? "Клип останется, даже когда место закончится." : "Клип снова как все: когда место закончится, он уйдёт в корзину.");
+  }
+  function tellKept() {
+    protect.textContent = clip.kept ? "Не беречь" : "Беречь";
+    protect.title = clip.kept ? "Сейчас клип останется, даже когда место закончится" : "Не убирать в корзину, когда место закончится";
+  }
+  tellKept();
+  // Without a limit nothing ever goes, and there is nothing to protect a clip from.
+  const unfollow = follow((_, settings) => (protect.hidden = !settings?.files.limit_gb));
+
   async function dispose() {
     closed = true;
+    unfollow();
     await close();
   }
 
@@ -165,6 +187,8 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     const before = remembered.get(key(clip));
     const part = before?.part ?? (whole ? { from: 0, to: length } : piece(length, length));
     const loudness = before?.loudness ?? lanes.map(() => 1);
+    /** Where the part for an upright video lies, from 0 at the left edge to 1 at the right one. */
+    let across = before?.across ?? 0.5;
     let lane = before?.lane ?? Math.max(0, lanes.findIndex((lane) => lane.name === VOICES[0]));
     let decided = false;
     let waves = null;
@@ -172,6 +196,8 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     let places = [];
     /** Whether the plate offers the places to send to. */
     let choosing = true;
+    /** Whether it asks what an upright video is to show. */
+    let framing = false;
 
     // Watching
     screen.style.aspectRatio = `${details.width} / ${details.height}`;
@@ -182,7 +208,9 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     const last = el("canvas", { hidden: true });
     const cover = el("button", { "aria-label": "Смотреть", title: "Пробел", onclick: toggle });
     words.remove();
-    screen.append(video, last, still, cover);
+    const aim = el("div", { className: "frame", tabIndex: 0, role: "slider", title: "Тяни мышью или двигай стрелками, с Shift быстрее. Enter делает клип", "aria-label": "Что войдёт в вертикальное видео", "aria-valuemin": 0, "aria-valuemax": 100 });
+    const crop = el("div", { className: "crop", hidden: true }, aim);
+    screen.append(video, last, still, cover, crop);
     // A far jump begins a new stream, and the last picture stays until that has one.
     video.addEventListener("emptied", () => (last.hidden = !last.width));
     video.addEventListener("loadeddata", () => {
@@ -330,9 +358,54 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       draw();
     }, { passive: false });
 
+    // The part of the picture for an upright video
+    /** Where the picture lies in its place, and how wide the part of it is. */
+    function picturePlace() {
+      const scale = Math.min(screen.clientWidth / details.width, screen.clientHeight / details.height);
+      const [wide, high] = [details.width * scale, details.height * scale];
+      return { wide, high, part: Math.min(wide, high * UPRIGHT) };
+    }
+
+    function drawFrame() {
+      if (!framing) return;
+      const { wide, high, part } = picturePlace();
+      const tall = Math.min(high, part / UPRIGHT);
+      Object.assign(aim.style, { left: `${(wide - part) * across}px`, top: `${(high - tall) / 2}px`, width: `${part}px`, height: `${tall}px` });
+      aim.setAttribute("aria-valuenow", Math.round(across * 100));
+    }
+
+    function slide(to) {
+      across = Math.min(1, Math.max(0, to));
+      drawFrame();
+    }
+
+    crop.onpointerdown = (event) => {
+      event.preventDefault();
+      aim.focus();
+      crop.setPointerCapture(event.pointerId);
+      const { wide, part } = picturePlace();
+      const at = (event) => event.clientX - crop.getBoundingClientRect().left;
+      const left = (wide - part) * across;
+      // Taken beside the frame, its middle comes to the pointer.
+      const held = event.target === aim ? at(event) - left : part / 2;
+      crop.onpointermove = (event) => wide > part && slide((at(event) - held) / (wide - part));
+      crop.onpointermove(event);
+    };
+    crop.onpointerup = crop.onpointercancel = () => (crop.onpointermove = null);
+    aim.onkeydown = (event) => {
+      // In a small window the button may be out of sight.
+      if (event.key === "Enter") return void make.click();
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (!step || event.ctrlKey || event.altKey || event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      slide(across + step * (event.shiftKey ? 0.1 : 0.01));
+    };
+
     /** The piece has moved. What came of the one before is over. */
     function changed() {
-      if (!choosing && !exporting) choose();
+      if (framing) upright.textContent = uprightTitle();
+      else if (!choosing && !exporting) choose();
       draw();
       clearTimeout(changed.timer);
       changed.timer = setTimeout(plan, 200);
@@ -355,6 +428,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         handle.setAttribute("aria-valuetext", clock(part[side], true));
       }
       long.textContent = clock(part.to - part.from);
+      drawFrame();
       const scale = devicePixelRatio;
       canvas.width = Math.round(wide * scale);
       canvas.height = Math.round((TAPE + WAVE) * scale);
@@ -446,15 +520,35 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
 
     // Sending
     const long = el("span", { className: "long" });
-    const offers = TARGETS.map(([target, name, title]) => button(name, "\u00a0", () => send(target), { title }));
+    const offers = TARGETS.map(([target, name, title]) => button(name, "\u00a0", () => (target === "vertical" ? askFrame() : send(target)), { title }));
+    const uprightTitle = () => `Вертикально, ${clock(part.to - part.from)}`;
+    const upright = el("b");
+    const make = button("Сделать", "\u00a0", () => send("vertical"));
+
+    /** Lets the user show on the video what an upright one is to have of it. */
+    function askFrame() {
+      choosing = false;
+      setFraming(true);
+      upright.textContent = uprightTitle();
+      show(el("span", { className: "words" }, upright, el("span", { textContent: "Поставь рамку на главное" })), make, button("Отмена", null, choose));
+      // Not the button: the space bar is for watching.
+      aim.focus();
+    }
+
+    function setFraming(is) {
+      framing = is;
+      crop.hidden = !is;
+      drawFrame();
+    }
 
     function choose() {
       choosing = true;
+      setFraming(false);
       show(long, ...offers);
       plan();
     }
 
-    const order = (target) => ({ path: clip.path, from: part.from, to: part.to, volumes: loudness, target });
+    const order = (target) => ({ path: clip.path, from: part.from, to: part.to, volumes: loudness, target, across });
 
     /** Tells what each place would get. */
     let planned = 0;
@@ -469,6 +563,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         if (mine !== planned) return;
         offers[index].disabled = !fits;
         offers[index].lastChild.textContent = words;
+        if (target === "vertical") make.lastChild.textContent = words;
       }));
       if (mine === planned) place();
     }
@@ -479,6 +574,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       const made = order(target);
       exporting = true;
       choosing = false;
+      setFraming(false);
       player.stop();
       let cancelled = false;
       const doing = el("b");
@@ -505,7 +601,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
         }));
         const left = (clip.size * (made.to - made.from)) / length;
         show(
-          text(`${copied ? "Скопировано" : "Готово"}, ${size(bytes)}`, copied && target !== "full" ? "Вставь в чат через Ctrl+V" : reveal),
+          text(`${copied ? "Скопировано" : "Готово"}, ${size(bytes)}`, copied && !SITES.includes(target) ? "Вставь в чат через Ctrl+V" : reveal),
           copied ? null : copy,
           clip.size - left > clip.size * WORTH ? button("Оставить только этот кусок", `Освободит ${size(clip.size - left)}`, () => leaveOnly(made)) : null,
           again);
@@ -584,7 +680,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       if (event.ctrlKey || event.altKey || event.metaKey) return;
       const target = event.target;
       const typing = target.matches("input, select");
-      const digit = /^(?:Digit|Numpad)([123])$/.exec(event.code)?.[1];
+      const digit = /^(?:Digit|Numpad)([1-4])$/.exec(event.code)?.[1];
       const offer = digit && choosing && !answer ? offers[digit - 1] : null;
       const act = {
         Space: target.matches("button") ? null : toggle,
@@ -602,6 +698,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
     const watcher = new ResizeObserver(draw);
     watcher.observe(time);
     watcher.observe(plate);
+    watcher.observe(screen);
     let frame = requestAnimationFrame(function step() {
       tick();
       frame = requestAnimationFrame(step);
@@ -613,7 +710,7 @@ export function openClip(stage, clip, { whole, removed, reopen }) {
       choose,
     };
     return async () => {
-      if (touched) remembered.set(key(clip), { part, loudness, lane });
+      if (touched) remembered.set(key(clip), { part, loudness, lane, across });
       place = () => {};
       cancelAnimationFrame(frame);
       clearTimeout(changed.timer);

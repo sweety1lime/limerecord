@@ -8,16 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
+use limerecord_common::room::{self, EXPORTS, Kept};
 use serde::Serialize;
 use tauri::State;
 use tauri::ipc::Response;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::ffmpeg::{self, Info};
-use crate::{App, Result, background, is_hidden, shell};
+use crate::{App, Result, background, shell};
 
-/// Folder for what has been made ready to send. It is not listed among the clips.
-pub const EXPORTS: &str = "Для отправки";
 /// Columns of a sound wave.
 const COLUMNS: usize = 4000;
 /// Samples a second to draw a sound wave from.
@@ -36,21 +35,25 @@ pub struct Clip {
     /// Milliseconds since 1970, as JavaScript counts.
     time: u64,
     size: u64,
+    /// Whether it stays when there is no room for old clips.
+    kept: bool,
 }
 
 /// All clips, the newest first.
 #[tauri::command]
 pub async fn clips(app: State<'_, App>) -> Result<Vec<Clip>> {
-    let folder = app.clips();
-    background(move || match list(&folder) {
-        Ok(clips) => Ok(clips),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("Папка {} не читается: {e}", folder.display())),
-    })
+    let (folder, marks) = (app.clips(), app.paths.kept.clone());
+    background(
+        move || match list(&folder, &Kept::load(&marks).unwrap_or_default()) {
+            Ok(clips) => Ok(clips),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("Папка {} не читается: {e}", folder.display())),
+        },
+    )
     .await
 }
 
-fn list(folder: &Path) -> io::Result<Vec<Clip>> {
+fn list(folder: &Path, kept: &Kept) -> io::Result<Vec<Clip>> {
     let mut clips = Vec::new();
     for entry in fs::read_dir(folder)?.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -59,17 +62,21 @@ fn list(folder: &Path) -> io::Result<Vec<Clip>> {
             if game != EXPORTS
                 && let Ok(entries) = fs::read_dir(entry.path())
             {
-                clips.extend(entries.flatten().filter_map(|entry| clip(&entry, &game)));
+                clips.extend(
+                    entries
+                        .flatten()
+                        .filter_map(|entry| clip(&entry, &game, kept)),
+                );
             }
         } else {
-            clips.extend(clip(&entry, ""));
+            clips.extend(clip(&entry, "", kept));
         }
     }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.time));
     Ok(clips)
 }
 
-fn clip(entry: &fs::DirEntry, game: &str) -> Option<Clip> {
+fn clip(entry: &fs::DirEntry, game: &str, kept: &Kept) -> Option<Clip> {
     let path = entry.path();
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     let data = entry.metadata().ok()?;
@@ -86,6 +93,7 @@ fn clip(entry: &fs::DirEntry, game: &str) -> Option<Clip> {
         game: game.into(),
         time: time.as_millis() as u64,
         size: data.len(),
+        kept: kept.has(&path, &data),
         path,
     })
 }
@@ -316,12 +324,20 @@ pub async fn clip_delete(app: State<'_, App>, path: String) -> Result<()> {
     background(move || discard(&clip)).await
 }
 
-/// Puts a clip into the recycle bin. Tests do not fill that of whoever runs them.
+/// Puts a clip into the recycle bin.
 pub fn discard(clip: &Path) -> Result<()> {
-    if is_hidden() {
-        return fs::remove_file(clip).map_err(|e| e.to_string());
+    if room::discard(clip) {
+        Ok(())
+    } else {
+        Err("Файл не удалился. Возможно, он открыт в другой программе.".into())
     }
-    shell::recycle(clip)
+}
+
+/// Lets a clip stay when old ones go to make room, or takes that back.
+#[tauri::command]
+pub async fn clip_mark(app: State<'_, App>, path: String, keep: bool) -> Result<()> {
+    let (marks, clip) = (app.paths.kept.clone(), app.clip(&path)?);
+    background(move || Kept::set(&marks, &clip, keep).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
@@ -377,7 +393,7 @@ mod tests {
         }
         // Still being recorded.
         let growing = fs::File::create(folder.join("e.mp4")).unwrap();
-        let mut found: Vec<_> = list(&folder)
+        let mut found: Vec<_> = list(&folder, &Kept::default())
             .unwrap()
             .into_iter()
             .map(|clip| (clip.game, clip.name))

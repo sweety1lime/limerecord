@@ -1,6 +1,6 @@
 // Which page is shown.
 
-import { $, attempt } from "./common.js";
+import { $, attempt, invoke } from "./common.js";
 import * as evening from "./evening.js";
 import * as all from "./all.js";
 import * as settings from "./settings.js";
@@ -37,6 +37,12 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   shown?.escape();
 });
+
+// The user can do nothing about a mistake in here, but it belongs into the report.
+let failures = 0;
+const failed = (what) => ++failures <= 20 && invoke("page_failed", { what: String(what?.stack ?? what) }).catch(() => {});
+addEventListener("error", (event) => failed(event.error ?? event.message));
+addEventListener("unhandledrejection", (event) => failed(event.reason));
 
 attempt(() => go("evening"));
 watch();

@@ -9,6 +9,7 @@ mod ffmpeg;
 mod keep;
 mod net;
 mod preview;
+mod report;
 mod settings;
 mod shell;
 mod update;
@@ -16,6 +17,7 @@ mod update;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use limerecord_common::is_hidden;
 use limerecord_common::paths::{self, Paths};
 use limerecord_common::recorder::{self, Action, RECORDER, State};
 use limerecord_common::settings::Settings;
@@ -78,11 +80,6 @@ fn recorder_start(app: tauri::State<App>) -> Result<()> {
         .map_err(|e| format!("Не запускается {RECORDER}: {e}"))
 }
 
-/// For tests: the window stays out of sight and leaves the keyboard and the clipboard alone.
-fn is_hidden() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("LIMERECORD_HIDDEN").is_some()
-}
-
 fn show(app: &AppHandle) {
     if is_hidden() {
         return;
@@ -116,6 +113,7 @@ fn main() {
             clips::clip_colours,
             clips::clip_delete,
             clips::clip_reveal,
+            clips::clip_mark,
             clips::clips_open,
             keep::clip_keep,
             preview::preview_open,
@@ -132,6 +130,10 @@ fn main() {
             settings::settings_folder,
             settings::settings_programs,
             settings::settings_file,
+            settings::settings_room,
+            report::report_make,
+            report::report_reveal,
+            report::page_failed,
             update::update_check,
             update::update_run,
             update::update_cancel,

@@ -17,6 +17,7 @@ serde_json = "1"
 tauri = { version = "2.13.1", features = ["custom-protocol"] }
 tauri-plugin-single-instance = "2"
 windows = { version = "0.101.0", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -30,6 +31,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

@@ -19,6 +19,8 @@ const LOG_LIMIT: u64 = 1 << 20;
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub settings: PathBuf,
+    /// Which clips stay although there is no room for them.
+    pub kept: PathBuf,
     pub log: PathBuf,
     /// Long replays until they are saved or outdated.
     pub buffer: PathBuf,
@@ -26,13 +28,15 @@ pub struct Paths {
     pub previews: PathBuf,
     /// What GitHub said about new versions, and their installer.
     pub updates: PathBuf,
+    /// What the user sends when something does not work.
+    pub report: PathBuf,
     /// Given with `--data`.
     folder: Option<PathBuf>,
 }
 
 impl Paths {
     /// Everything in `folder`, or in the user's folders for application data.
-    fn new(folder: Option<PathBuf>) -> io::Result<Self> {
+    pub fn new(folder: Option<PathBuf>) -> io::Result<Self> {
         let user = |name: &str| {
             env::var_os(name)
                 .map(|path| PathBuf::from(path).join("LimeRecord"))
@@ -48,10 +52,12 @@ impl Paths {
         fs::create_dir_all(&local)?;
         let paths = Self {
             settings: roaming.join("settings.toml"),
+            kept: roaming.join("kept.txt"),
             log: local.join("log.txt"),
             buffer: local.join("buffer"),
             previews: local.join("previews"),
             updates: local.join("updates"),
+            report: local.join("LimeRecord отчёт.txt"),
             folder,
         };
         if fs::metadata(&paths.log).is_ok_and(|m| m.len() > LOG_LIMIT) {

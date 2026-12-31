@@ -5,6 +5,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+use limerecord_common::room::Kept;
 use tauri::State;
 
 use crate::clips::{discard, info};
@@ -20,7 +21,14 @@ const SLACK: f64 = 1.0;
 #[tauri::command]
 pub async fn clip_keep(app: State<'_, App>, path: String, from: f64, to: f64) -> Result<()> {
     let (previews, clip) = (app.paths.previews.clone(), app.clip(&path)?);
-    background(move || keep(&info(&previews, &clip)?, &clip, from, to, discard)).await
+    let marks = app.paths.kept.clone();
+    background(move || {
+        keep(&info(&previews, &clip)?, &clip, from, to, discard)?;
+        // Whoever has cut out a moment wants to have it for long. Without the mark it is there too.
+        let _ = Kept::set(&marks, &clip, true);
+        Ok(())
+    })
+    .await
 }
 
 fn keep(

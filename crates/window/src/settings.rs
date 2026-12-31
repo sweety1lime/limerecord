@@ -1,16 +1,19 @@
 //! The settings page.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use limerecord_common::autostart;
 use limerecord_common::game::{self, Program};
 use limerecord_common::paths;
 use limerecord_common::recorder::RECORDER;
+use limerecord_common::room::{self, Kept, Room};
 use limerecord_common::settings::Settings;
 use serde::Serialize;
 use tauri::{State, WebviewWindow};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1,
+};
 
 use crate::{App, Result, background, shell, update};
 
@@ -49,6 +52,44 @@ pub async fn settings_read(app: State<'_, App>) -> Result<Page> {
     .await
 }
 
+/// What it would mean for the clips to save these settings, for the page to tell in advance.
+#[tauri::command]
+pub async fn settings_room(app: State<'_, App>, settings: serde_json::Value) -> Result<Room> {
+    let settings: Settings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    let marks = app.paths.kept.clone();
+    background(move || {
+        let kept = Kept::load(&marks).map_err(|e| e.to_string())?;
+        match room::measure(&paths::clips(&settings), &kept, settings.files.limit_gb) {
+            // The folder for clips is made with the first of them.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Room::default()),
+            room => room.map_err(|e| e.to_string()),
+        }
+    })
+    .await
+}
+
+/// The graphics cards, each with the sizes of its monitors.
+pub fn cards() -> windows::core::Result<Vec<(String, Vec<String>)>> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let cards = (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok());
+    let card = |adapter: IDXGIAdapter1| {
+        let name = unsafe { adapter.GetDesc1()? }.Description;
+        let monitors = (0..)
+            .map_while(|i| unsafe { adapter.EnumOutputs(i) }.ok())
+            .filter_map(|output| unsafe { output.GetDesc() }.ok())
+            .map(|monitor| size(&monitor))
+            .collect();
+        let name = String::from_utf16_lossy(&name);
+        Ok((name.trim_end_matches('\0').into(), monitors))
+    };
+    cards.map(card).collect()
+}
+
+fn size(monitor: &DXGI_OUTPUT_DESC) -> String {
+    let area = monitor.DesktopCoordinates;
+    format!("{}×{}", area.right - area.left, area.bottom - area.top)
+}
+
 type Displays = (Vec<String>, Vec<(&'static str, &'static str)>);
 
 /// The monitors and the encoders of the cards they are connected to.
@@ -61,9 +102,7 @@ fn displays() -> windows::core::Result<Displays> {
             if !monitor.AttachedToDesktop.as_bool() {
                 continue;
             }
-            let area = monitor.DesktopCoordinates;
-            let (width, height) = (area.right - area.left, area.bottom - area.top);
-            monitors.push(format!("{width}×{height}"));
+            monitors.push(size(&monitor));
             let vendor: &[_] = match unsafe { adapter.GetDesc1()? }.VendorId {
                 0x10DE => &[
                     ("hevc_nvenc", "HEVC"),

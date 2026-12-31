@@ -1,7 +1,7 @@
 // The settings. They are written when the user says so and not at every change, because most of
 // them begin the replay anew.
 
-import { attempt, el, invoke, note, size } from "./common.js";
+import { attempt, el, fileCount, invoke, note, size } from "./common.js";
 import { programs } from "./programs.js";
 import { readSettings } from "./recorder.js";
 import { look } from "./update.js";
@@ -151,6 +151,7 @@ function build(root, page, reload) {
     return row(text, null, button);
   };
 
+  const { audio, files, replay, sounds, updates, video, window: opening } = now;
   const room = el("span");
   const measure = () => {
     const { enabled, minutes } = now.replay;
@@ -177,10 +178,39 @@ function build(root, page, reload) {
     if (!path) return;
     now.files.folder = path;
     tellFolder();
+    tellRoom();
     changed();
   });
 
-  const { audio, files, replay, sounds, updates, video, window: opening } = now;
+  // What a limit means is told before it is saved: files will go.
+  const GIGABYTES = [20, 50, 100, 200, 500];
+  const limits = [...new Set([...GIGABYTES, files.limit_gb])].filter(Boolean).sort((one, other) => one - other);
+  const rooms = [[0, "Сколько угодно"], ...limits.map((value) => [value, size(value * 1e9)])];
+  const taken = el("span");
+  let asked = 0;
+  async function tellRoom() {
+    const mine = ++asked;
+    const room = await invoke("settings_room", { settings: now }).catch(() => null);
+    if (mine !== asked) return;
+    const all = room ? ` Сейчас занято ${size(room.taken)}.` : "";
+    const gone = room?.files.length ? ` После сохранения уйдёт ${fileCount(room.files.length)}, ${size(room.over)}.` : "";
+    taken.textContent = files.limit_gb
+      ? `Самые старые уходят в корзину. Клипы моложе суток, с отметкой «Беречь» и со своим именем остаются.${all}${gone}`
+      : `Старые клипы не удаляются.${all}`;
+  }
+  tellRoom();
+
+  const report = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    await attempt(async () => {
+      const { copied } = await invoke("report_make");
+      if (copied) return note("Отчёт скопирован. Вставь его в чат через Ctrl+V.");
+      await invoke("report_reveal");
+    });
+    button.disabled = false;
+  };
+
   const [apps, hint] = programs(now, settings, !!page.error, changed);
   const section = (name, ...rows) => el("section", {}, el("h2", { textContent: name }), rows);
   const fields = [
@@ -206,7 +236,9 @@ function build(root, page, reload) {
         list("Формат видео", [["", "Подобрать по видеокарте"], ...encoders], video.encoder, (value) => (video.encoder = value))),
       row("Тип файла", "MP4 открывается везде. Оборванная запись уцелеет и в MP4, и в MKV.",
         choice("Тип файла", [["mp4", "MP4"], ["mkv", "MKV"]], files.format, (value) => (files.format = value))),
-      row("Папка", folder, wide("Выбрать другую", pick))),
+      row("Папка", folder, wide("Выбрать другую", pick)),
+      row("Сколько места отдать откатам и записям", taken,
+        list("Сколько места отдать откатам и записям", rooms, files.limit_gb, (value) => { files.limit_gb = value; tellRoom(); }))),
     section("Программа",
       row("Запускать вместе с Windows", null, either("Запускать вместе с Windows", autostart, (on) => (autostart = on))),
       row("Звук, когда откат сохранён", "В запись он не попадает.", either("Звук, когда откат сохранён", sounds.enabled, (on) => (sounds.enabled = on))),
@@ -217,7 +249,9 @@ function build(root, page, reload) {
   if (page.error) for (const section of fields) for (const control of section.querySelectorAll("button, select")) control.disabled = true;
   fields.at(-1).append(
     row(`Версия ${page.version}`, null, wide("Проверить сейчас", (event) => look(event.currentTarget))),
-    row("Файл настроек", null, wide("Открыть", openFile)));
+    row("Файл настроек", null, wide("Открыть", openFile)),
+    row("Отчёт для автора", "Если что-то не работает. Внутри журнал с названиями игр и клипов, видеокарта, Windows и настройки. Самих клипов нет.",
+      wide("Скопировать отчёт", report)));
   root.replaceChildren(...(page.error ? [problem(page.error.trim())] : []), ...fields, bar);
   return leave;
 }
